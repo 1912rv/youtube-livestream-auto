@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import hashlib
 import html
 import logging
 import os
 import re
 import signal
+import subprocess
 import tempfile
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -22,15 +24,36 @@ import requests
 from PIL import Image, ImageStat
 
 from chesscast.config import Settings
-from chesscast.media import LiveOutput, create_thumbnail
+from chesscast.media import GameRecap, LiveOutput, create_thumbnail
 from chesscast.metadata import make_metadata
-from chesscast.move_quality import classify_moves
+from chesscast.move_quality import analyze_game
+from chesscast.spoken_analysis import (
+    build_local_game_summary,
+    create_local_spoken_review,
+    create_spoken_review,
+    spoken_analysis_enabled,
+)
 from chesscast.youtube import schedule_broadcast
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
+
+class JsonLogFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        entry = {
+            "timestamp": datetime.fromtimestamp(
+                record.created, timezone.utc
+            ).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        if record.exc_info:
+            entry["exception"] = self.formatException(record.exc_info)
+        return json.dumps(entry, ensure_ascii=True)
+
+
+_log_handler = logging.StreamHandler()
+_log_handler.setFormatter(JsonLogFormatter())
+logging.basicConfig(level=logging.INFO, handlers=[_log_handler])
 logger = logging.getLogger(__name__)
 GAME_DIR = Path(os.getenv("HISTORICAL_GAME_DIR", "/games"))
 PLAYER_DIR = Path(os.getenv("CHESSCAST_PLAYER_DIR", "/app/assets/players"))
@@ -61,6 +84,8 @@ class PreparedGame:
     title: str
     subtitle: str
     annotations: list[str | None]
+    evaluations: list[tuple[int | None, int | None] | None]
+    opening: str
     signature: str
     youtube_title: str
     description: str
@@ -194,9 +219,27 @@ def prepare_game(path: Path, analyze: bool = True) -> PreparedGame:
     )
     _fetch_portrait(white)
     _fetch_portrait(black)
-    annotations = classify_moves(game) if analyze else []
-    return PreparedGame(path, game, white, black, title, subtitle, annotations,
-                        signature, youtube_title, description)
+    if analyze:
+        annotations, evaluations = analyze_game(game)
+    else:
+        annotations, evaluations = [], []
+    opening = game.headers.get("Opening", "")
+    if not opening and game.headers.get("ECO"):
+        opening = f"ECO {game.headers['ECO']}"
+    return PreparedGame(
+        path=path,
+        game=game,
+        white=white,
+        black=black,
+        title=title,
+        subtitle=subtitle,
+        annotations=annotations,
+        evaluations=evaluations,
+        opening=opening,
+        signature=signature,
+        youtube_title=youtube_title,
+        description=description,
+    )
 
 
 def game_signature(game: chess.pgn.Game) -> str:
@@ -210,6 +253,9 @@ def game_signature(game: chess.pgn.Game) -> str:
 
 
 def fetch_archive_game(seen: set[str]) -> Path | None:
+    deadline = time.monotonic() + max(
+        1.0, float(os.getenv("GAME_LOAD_TIMEOUT_SECONDS", "120"))
+    )
     configured_urls = [
         value.strip()
         for value in os.getenv("HISTORICAL_PGN_URLS", "").split(",")
@@ -217,11 +263,17 @@ def fetch_archive_game(seen: set[str]) -> Path | None:
     ]
     urls = configured_urls or list(DEFAULT_ARCHIVE_URLS)
     for url in urls:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.warning("Historical PGN loading exceeded its configured timeout")
+            return None
         if not url.startswith("https://"):
             logger.warning("Ignoring non-HTTPS historical PGN source")
             continue
         try:
-            response = requests.get(url, timeout=(5, 30))
+            response = requests.get(
+                url, timeout=(min(5, remaining), min(30, remaining))
+            )
             response.raise_for_status()
             source = StringIO(response.text)
             while game := chess.pgn.read_game(source):
@@ -317,22 +369,34 @@ def clear_downloaded_game_cache() -> None:
         )
 
 
-def prepare_next_game(paths: list[Path], index: int, seen: set[str]) -> PreparedGame:
-    archive_path = fetch_archive_game(seen)
-    if archive_path is not None:
-        return prepare_game(archive_path)
+def prepare_next_game(
+    paths: list[Path], index: int, seen: set[str], *, bundled_only: bool = False
+) -> PreparedGame:
+    if not bundled_only:
+        archive_path = fetch_archive_game(seen)
+        if archive_path is not None:
+            return prepare_game(archive_path, analyze=False)
 
     for offset in range(len(paths)):
         path = paths[(index + offset) % len(paths)]
         signature = game_signature(load_game(path))
         if signature not in seen:
             remember_game_signature(signature)
-            return prepare_game(path)
-    return prepare_game(paths[index % len(paths)])
+            return prepare_game(path, analyze=False)
+    return prepare_game(paths[index % len(paths)], analyze=False)
 
 
 def game_files() -> list[Path]:
-    paths = list(GAME_DIR.glob("*.pgn"))
+    paths = []
+    for path in GAME_DIR.glob("*.pgn"):
+        try:
+            game = load_game(path)
+            if game.end().ply() == 0:
+                raise ValueError("PGN contains no moves")
+        except (OSError, ValueError) as error:
+            logger.warning("Skipping invalid PGN %s: %s", path.name, error)
+            continue
+        paths.append(path)
     priority = {"morphy-opera-1858.pgn": 0, "anderssen-immortal-1851.pgn": 1}
     return sorted(paths, key=lambda path: (priority.get(path.name, 2), path.name))
 
@@ -347,31 +411,44 @@ def announce_when_ready(future: Future[PreparedGame], outputs: list[LiveOutput])
 
 
 def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
-                 max_games: int = 0, max_runtime_seconds: float = 0) -> None:
+                 max_games: int = 0, max_runtime_seconds: float = 0,
+                 record_preview: Path | None = None,
+                 bundled_only: bool = False) -> None:
     move_delay = max(0.1, float(os.getenv("HISTORICAL_MOVE_DELAY", "8")))
-    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="game-prefetch")
+    executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="game-prefetch")
     current_index = paths.index(first.path) if first.path in paths else -1
     current = first
     stream_started = time.monotonic()
-    current_analysis = executor.submit(classify_moves, current.game)
+    current_analysis = executor.submit(analyze_game, current.game)
     next_index = (current_index + 1) % len(paths)
     prune_game_cache()
     seen = cached_game_signatures()
     seen.add(current.signature)
-    next_game = executor.submit(prepare_next_game, paths, next_index, set(seen))
+    next_game = executor.submit(
+        prepare_next_game, paths, next_index, set(seen), bundled_only=bundled_only
+    )
     thumbnail = Path(os.getenv("THUMBNAIL_OUTPUT", "/output/chesscast-thumbnail.png"))
     create_thumbnail(thumbnail, current.title, current.white, current.black,
                      current.game.board(), current.subtitle)
-    outputs = [
-        LiveOutput(settings.youtube_rtmp_url, current.title,
-                   settings.music_file, settings.music_volume,
-                   current.subtitle, layout="landscape")
-    ]
-    if settings.youtube_vertical_rtmp_url:
-        outputs.append(
-            LiveOutput(settings.youtube_vertical_rtmp_url, current.title,
+    if record_preview is not None:
+        outputs = [
+            LiveOutput(
+                "", current.title, settings.music_file, settings.music_volume,
+                current.subtitle, layout="landscape", opening=current.opening,
+                recording_path=record_preview,
+            )
+        ]
+    else:
+        outputs = [
+            LiveOutput(settings.youtube_rtmp_url, current.title,
                        settings.music_file, settings.music_volume,
-                       current.subtitle, layout="vertical")
+                       current.subtitle, layout="landscape", opening=current.opening)
+        ]
+        if settings.youtube_vertical_rtmp_url:
+            outputs.append(
+                LiveOutput(settings.youtube_vertical_rtmp_url, current.title,
+                           settings.music_file, settings.music_volume,
+                           current.subtitle, layout="vertical", opening=current.opening)
         )
     for output in outputs:
         output.update(current.game.board(), current.white, current.black, None,
@@ -379,21 +456,42 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
     try:
         for output in outputs:
             output.start()
-        current_annotations = current_analysis.result()
+        current_annotations, current_evaluations = current_analysis.result()
         games_completed = 0
         while True:
+            spoken_review_future = (
+                executor.submit(
+                    create_spoken_review,
+                    current.game,
+                    current_annotations,
+                    current_evaluations,
+                )
+                if spoken_analysis_enabled()
+                else executor.submit(
+                    create_local_spoken_review,
+                    current.game,
+                    current_annotations,
+                    current_evaluations,
+                )
+            )
             logger.info("Playing %s: %s vs %s", current.title, current.white, current.black)
             board = current.game.board()
             time.sleep(move_delay)
             announced = announce_when_ready(next_game, outputs)
-            for index, move in enumerate(current.game.mainline_moves()):
+            played_san: list[str] = []
+            moves = list(current.game.mainline_moves())
+            for index, move in enumerate(moves):
                 san = board.san(move)
+                played_san.append(san)
                 board.push(move)
                 quality = (current_annotations[index]
                            if index < len(current_annotations) else None)
+                evaluation = (current_evaluations[index]
+                              if index < len(current_evaluations) else None)
                 for output in outputs:
                     output.update(board, current.white, current.black, move,
-                                  current.title, current.subtitle, quality)
+                                  current.title, current.subtitle, quality,
+                                  evaluation, current.opening)
                 logger.info("Historical replay: %s%s", san,
                             f" [{quality}]" if quality else "")
                 if not announced:
@@ -402,23 +500,162 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
             games_completed += 1
             logger.info("Completed historical game %d%s", games_completed,
                         f"/{max_games}" if max_games else "")
+            priorities = {
+                "BLUNDER": 4,
+                "MISTAKE": 3,
+                "MISS": 2,
+                "BRILLIANT": 1,
+            }
+            critical_index = max(
+                (index for index, label in enumerate(current_annotations)
+                 if label in priorities),
+                key=lambda index: priorities[current_annotations[index] or ""],
+                default=None,
+            )
+            result = current.game.headers.get("Result", "*")
+            if result == "*":
+                result = board.result(claim_draw=True)
+            critical_quality = (
+                current_annotations[critical_index]
+                if critical_index is not None else None
+            )
+            if critical_index is not None and critical_index < len(played_san):
+                critical_san = played_san[critical_index]
+                critical_move = moves[critical_index]
+                critical_board = current.game.board()
+                for preceding_move in moves[:critical_index]:
+                    critical_board.push(preceding_move)
+                critical_number = critical_board.fullmove_number
+                move_prefix = (
+                    f"{critical_number}. "
+                    if critical_board.turn == chess.WHITE
+                    else f"{critical_number}... "
+                )
+                key_move = f"{move_prefix}{critical_san}"
+            else:
+                critical_san = "no critical move tagged"
+                critical_move = moves[-1] if moves else None
+                if played_san:
+                    final_move_board = current.game.board()
+                    for preceding_move in moves[:-1]:
+                        final_move_board.push(preceding_move)
+                    final_prefix = (
+                        f"{final_move_board.fullmove_number}. "
+                        if final_move_board.turn == chess.WHITE
+                        else f"{final_move_board.fullmove_number}... "
+                    )
+                    key_move = f"Final move: {final_prefix}{played_san[-1]}"
+                else:
+                    key_move = critical_san
+            analysis_summary = build_local_game_summary(current.game)
+            transition_delay = max(
+                0.0, float(os.getenv("INTER_GAME_TRANSITION_SECONDS", "8"))
+            )
+            will_continue = not (
+                (max_games and games_completed >= max_games)
+                or (
+                    max_runtime_seconds
+                    and time.monotonic() - stream_started + transition_delay
+                    >= max_runtime_seconds
+                )
+            )
+            for output in outputs:
+                output.show_recap(
+                    GameRecap(
+                        result=result,
+                        key_move=key_move,
+                        key_quality=critical_quality,
+                        analysis_summary=analysis_summary,
+                        will_continue=will_continue,
+                    ),
+                    critical_move,
+                    critical_quality,
+                )
+            logger.info("Final analysis summary: %s", analysis_summary)
+            transition_deadline = time.monotonic() + transition_delay
+            spoken_wait_seconds = max(
+                1.0, float(os.getenv("SPOKEN_ANALYSIS_WAIT_SECONDS", "90"))
+            )
+            spoken_deadline = time.monotonic() + spoken_wait_seconds
+            spoken_resolved = spoken_review_future is None
+            audio_deadline = 0.0
+            while True:
+                now = time.monotonic()
+                if spoken_review_future is not None and not spoken_resolved:
+                    if spoken_review_future.done():
+                        try:
+                            pcm_audio = spoken_review_future.result()
+                            if pcm_audio:
+                                durations = [
+                                    output.enqueue_voice(pcm_audio)
+                                    for output in outputs
+                                ]
+                                audio_deadline = time.monotonic() + max(durations)
+                                logger.info(
+                                    "Queued %.1fs of spoken game review",
+                                    max(durations),
+                                )
+                        except Exception:
+                            logger.exception("Spoken review failed")
+                            if spoken_analysis_enabled():
+                                try:
+                                    pcm_audio = create_local_spoken_review(
+                                        current.game,
+                                        current_annotations,
+                                        current_evaluations,
+                                    )
+                                    durations = [
+                                        output.enqueue_voice(pcm_audio)
+                                        for output in outputs
+                                    ]
+                                    audio_deadline = time.monotonic() + max(durations)
+                                    logger.warning(
+                                        "Used local narration after browser review failed"
+                                    )
+                                except (OSError, RuntimeError, subprocess.SubprocessError):
+                                    logger.exception("Local narration fallback failed")
+                        spoken_resolved = True
+                    elif now >= spoken_deadline:
+                        logger.warning(
+                            "Spoken review did not finish within %.0f seconds",
+                            spoken_wait_seconds,
+                        )
+                        spoken_resolved = True
+                if not announced:
+                    announced = announce_when_ready(next_game, outputs)
+                deadline = max(transition_deadline, audio_deadline + 0.5)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 and spoken_resolved:
+                    break
+                time.sleep(min(0.25, remaining) if remaining > 0 else 0.25)
             if max_games and games_completed >= max_games:
-                logger.info("Game limit reached; stopping both RTMP outputs cleanly")
+                logger.info("Game limit reached; stopping outputs cleanly")
                 break
             if (max_runtime_seconds
                     and time.monotonic() - stream_started >= max_runtime_seconds):
                 logger.info("Runtime limit reached at game boundary; stopping both outputs")
                 break
             # The encoder and music keep running; only the board/game metadata changes.
-            current = next_game.result()
+            next_prepared = next_game.result()
+            if not announced:
+                for output in outputs:
+                    output.set_next_game(
+                        next_prepared.title, next_prepared.white, next_prepared.black
+                    )
+            current = next_prepared
             seen.add(current.signature)
             current_index = paths.index(current.path) if current.path in paths else next_index
             next_index = (current_index + 1) % len(paths)
-            next_game = executor.submit(prepare_next_game, paths, next_index, set(seen))
-            current_annotations = current.annotations
+            next_game = executor.submit(
+                prepare_next_game, paths, next_index, set(seen),
+                bundled_only=bundled_only,
+            )
+            current_analysis = executor.submit(analyze_game, current.game)
             for output in outputs:
                 output.update(current.game.board(), current.white, current.black, None,
-                              current.title, current.subtitle)
+                              current.title, current.subtitle,
+                              opening=current.opening)
+            current_annotations, current_evaluations = current_analysis.result()
     except KeyboardInterrupt:
         logger.info("Stopping archived game playlist")
     finally:
@@ -438,25 +675,32 @@ def main() -> None:
                         help="Schedule in ISO-8601 with timezone, then stream at that time")
     parser.add_argument("--privacy", choices=("private", "unlisted", "public"),
                         default="private")
-    parser.add_argument("--no-ai-metadata", action="store_true",
-                        help="Use the accurate template instead of optional OpenAI metadata")
     parser.add_argument("--max-games", type=int,
                         default=int(os.getenv("MAX_GAMES", "0")),
                         help="Stop cleanly after this many completed games; 0 means unlimited")
     parser.add_argument("--max-runtime-seconds", type=float,
                         default=float(os.getenv("MAX_STREAM_SECONDS", "0")),
                         help="Stop at the next game boundary after this runtime; 0 means unlimited")
+    parser.add_argument(
+        "--record-preview",
+        type=Path,
+        help="Record a local landscape MP4 without requiring YouTube RTMP keys",
+    )
     args = parser.parse_args()
     if args.max_games < 0 or args.max_runtime_seconds < 0:
         parser.error("game and runtime limits must be zero or greater")
+    if args.schedule_at and args.record_preview:
+        parser.error("--schedule-at cannot be combined with --record-preview")
 
     try:
-        settings = Settings.from_env()
+        settings = Settings.from_env(require_stream_url=not bool(args.record_preview))
         paths = game_files()
         if not paths:
             raise ValueError(f"No historical PGN files found in {GAME_DIR}")
         seen = cached_game_signatures()
-        first_path = fetch_archive_game(seen) or paths[0]
+        first_path = (
+            paths[0] if args.record_preview else fetch_archive_game(seen) or paths[0]
+        )
         if first_path in paths:
             remember_game_signature(game_signature(load_game(first_path)))
         first = prepare_game(first_path, analyze=False)
@@ -472,7 +716,6 @@ def main() -> None:
                 event=first.game.headers.get("Event", first.title),
                 site=first.game.headers.get("Site", "Chess archive"),
                 year=first.game.headers.get("Date", "").split(".", 1)[0],
-                generate_with_ai=not args.no_ai_metadata,
             )
             first = replace(first, title=title, youtube_title=title, description=description)
             thumbnail = Path(os.getenv("THUMBNAIL_OUTPUT", "/output/chesscast-thumbnail.png"))
@@ -492,7 +735,9 @@ def main() -> None:
                 time.sleep(min(60, (scheduled_at - datetime.now(scheduled_at.tzinfo)).total_seconds()))
     
         run_playlist(settings, paths, first, max_games=args.max_games,
-                     max_runtime_seconds=args.max_runtime_seconds)
+                     max_runtime_seconds=args.max_runtime_seconds,
+                     record_preview=args.record_preview,
+                     bundled_only=bool(args.record_preview))
     finally:
         clear_downloaded_game_cache()
 
