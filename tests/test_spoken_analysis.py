@@ -11,9 +11,13 @@ from chesscast.media import AUDIO_CHUNK_BYTES, LiveOutput, _move_quality_label
 from chesscast.spoken_analysis import (
     _build_review_prompt,
     audio_duration_seconds,
+    build_game_introduction,
     build_local_game_review,
     build_local_game_summary,
+    build_move_commentary_lines,
     create_local_spoken_review,
+    create_game_introduction_audio,
+    create_move_commentary_audio,
     create_spoken_review,
     spoken_analysis_enabled,
     _synthesize_pcm,
@@ -75,6 +79,49 @@ class SpokenAnalysisTests(unittest.TestCase):
         self.assertIn("Philidor Defense", summary)
         self.assertIn("Queen checks on b8 and is taken; the rook then mates on d8", summary)
         self.assertIn("Engine labels are estimates.", summary)
+
+    def test_move_commentary_tracks_each_move_and_marks_engine_estimates(self) -> None:
+        lines = build_move_commentary_lines(
+            sample_game(), ["BOOK", "BLUNDER"]
+        )
+        self.assertEqual(len(lines), len(list(sample_game().mainline_moves())))
+        self.assertEqual(
+            lines[0], "Paul Morphy opens with e4, taking space in the center."
+        )
+        self.assertIn("Duke Karl meets that with e5", lines[1])
+        self.assertIn("putting pressure on the pawn on e5", lines[2])
+        self.assertIn("Stockfish suggests a possible blunder", lines[1])
+        self.assertIn("that's checkmate", lines[-1])
+
+    def test_game_introduction_uses_only_recorded_game_details(self) -> None:
+        introduction = build_game_introduction(sample_game())
+        self.assertIn("Morphy's Opera Game, from 1858", introduction)
+        self.assertIn("Paul Morphy, playing White", introduction)
+        self.assertIn("Duke Karl and Count Isouard with Black", introduction)
+        self.assertIn("Philidor Defense", introduction)
+
+    def test_game_introduction_audio_is_synthesized(self) -> None:
+        pcm_audio = bytes(AUDIO_CHUNK_BYTES)
+        with patch(
+            "chesscast.spoken_analysis._synthesize_pcm",
+            return_value=pcm_audio,
+        ) as synthesize:
+            result = create_game_introduction_audio(sample_game())
+        self.assertEqual(result, pcm_audio)
+        self.assertIn("Let's see how it unfolds.", synthesize.call_args.args[0])
+
+    def test_move_audio_returns_one_clip_per_move(self) -> None:
+        game = chess.pgn.Game()
+        board = game.board()
+        node = game
+        for uci in ("e2e4", "e7e5"):
+            move = chess.Move.from_uci(uci)
+            node = node.add_main_variation(move)
+            board.push(move)
+
+        clips = create_move_commentary_audio(game, ["BOOK", "BOOK"])
+        self.assertEqual(len(clips), 2)
+        self.assertTrue(all(audio_duration_seconds(clip) > 0.2 for clip in clips))
 
     def test_recorded_preview_can_speak_local_game_review(self) -> None:
         pcm_audio = bytes(AUDIO_CHUNK_BYTES)

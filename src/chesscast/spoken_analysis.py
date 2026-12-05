@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -428,7 +429,7 @@ def _synthesize_pcm(review: str) -> bytes:
     model = os.getenv(
         "PIPER_MODEL", "/opt/piper/en_US-lessac-medium.onnx"
     )
-    length_scale = os.getenv("PIPER_LENGTH_SCALE", "0.85")
+    length_scale = os.getenv("PIPER_LENGTH_SCALE", "0.95")
     with tempfile.TemporaryDirectory(prefix="chesscast-voice-") as directory:
         wav_path = Path(directory) / "review.wav"
         subprocess.run(
@@ -443,18 +444,247 @@ def _synthesize_pcm(review: str) -> bytes:
             capture_output=True,
             timeout=90,
         )
-        wav = wav_path.read_bytes()
+        return _wav_to_pcm(wav_path)
+
+
+def _wav_to_pcm(wav_path: Path) -> bytes:
     return subprocess.run(
         [
             "ffmpeg", "-v", "error", "-i", "pipe:0",
             "-f", "s16le", "-acodec", "pcm_s16le", "-ar", str(AUDIO_RATE),
             "-ac", str(AUDIO_CHANNELS), "pipe:1",
         ],
-        input=wav,
+        input=wav_path.read_bytes(),
         check=True,
         capture_output=True,
         timeout=60,
     ).stdout
+
+
+def build_game_introduction(game: chess.pgn.Game) -> str:
+    event = game.headers.get("Event", "").strip()
+    title = {
+        "Paris Opera House": "Morphy's Opera Game",
+        "The Immortal Game": "The Immortal Game",
+    }.get(event, event or "a recorded chess game")
+    date = game.headers.get("Date", "")
+    year_match = re.search(r"\b\d{4}\b", date)
+    year = f", from {year_match.group(0)}" if year_match else ""
+
+    def spoken_name(name: str, fallback: str) -> str:
+        players = []
+        for person in name.split("/"):
+            person = person.strip()
+            if "," in person:
+                surname, given = (part.strip() for part in person.split(",", 1))
+                person = f"{given} {surname}"
+            if person:
+                players.append(person)
+        if not players:
+            return fallback
+        if len(players) == 1:
+            return players[0]
+        return f"{', '.join(players[:-1])} and {players[-1]}"
+
+    white = spoken_name(game.headers.get("White", ""), "White")
+    black = spoken_name(game.headers.get("Black", ""), "Black")
+    lines = [
+        f"Coming up, {title}{year}.",
+        f"{white}, playing White, faces {black} with Black.",
+    ]
+    site = game.headers.get("Site", "").strip()
+    if site and site != "?":
+        lines.append(f"This game was played in {site}.")
+    opening = game.headers.get("Opening", "").strip()
+    if opening:
+        lines.append(f"They open with the {opening}.")
+    lines.append("Let's see how it unfolds.")
+    return " ".join(lines)
+
+
+def create_game_introduction_audio(game: chess.pgn.Game) -> bytes:
+    introduction = build_game_introduction(game)
+    pcm = _synthesize_pcm(introduction)
+    if not pcm:
+        raise RuntimeError("Local speech synthesis produced no game introduction")
+    logger.info("Generated spoken introduction for %s", game.headers.get("Event", "game"))
+    return pcm
+
+
+def build_move_commentary_lines(
+    game: chess.pgn.Game, annotations: list[str | None]
+) -> list[str]:
+    commentary = []
+    notable_labels = {
+        "BRILLIANT": "a possible brilliant move",
+        "INACCURACY": "a possible inaccuracy",
+        "MISTAKE": "a possible mistake",
+        "MISS": "a possible missed opportunity",
+        "BLUNDER": "a possible blunder",
+    }
+    white_player = game.headers.get("White", "White").split("/", 1)[0].strip()
+    black_player = game.headers.get("Black", "Black").split("/", 1)[0].strip()
+
+    def player_name(name: str, fallback: str) -> str:
+        if "," in name:
+            surname, given = (part.strip() for part in name.split(",", 1))
+            return f"{given} {surname}"
+        return name or fallback
+
+    white_player = player_name(white_player, "White")
+    black_player = player_name(black_player, "Black")
+    board = game.board()
+    for index, move in enumerate(game.mainline_moves()):
+        side = board.turn
+        player = white_player if side == chess.WHITE else black_player
+        moving_piece = board.piece_at(move.from_square)
+        if moving_piece is None:
+            raise ValueError(f"No moving piece on {chess.square_name(move.from_square)}")
+
+        piece_name = chess.piece_name(moving_piece.piece_type)
+        target = chess.square_name(move.to_square)
+        is_castling = board.is_castling(move)
+        is_capture = board.is_capture(move)
+        if board.is_castling(move):
+            direction = (
+                "kingside"
+                if chess.square_file(move.to_square) > chess.square_file(move.from_square)
+                else "queenside"
+            )
+            description = f"castle {direction}"
+        else:
+            if is_capture:
+                if board.is_en_passant(move):
+                    captured_square = chess.square_name(
+                        move.to_square - 8 if side == chess.WHITE
+                        else move.to_square + 8
+                    )
+                    description = f"takes the pawn on {captured_square} en passant"
+                else:
+                    description = f"takes on {target} with the {piece_name}"
+                alternatives = [
+                    candidate for candidate in board.legal_moves
+                    if candidate != move and candidate.to_square == move.to_square
+                    and board.piece_at(candidate.from_square).piece_type
+                    == moving_piece.piece_type
+                ]
+                if alternatives:
+                    description += f" from {chess.square_name(move.from_square)}"
+            elif moving_piece.piece_type == chess.PAWN:
+                description = f"pushes the pawn to {target}"
+            else:
+                description = f"moves the {piece_name} to {target}"
+            if move.promotion:
+                description += f", promoting to a {chess.piece_name(move.promotion)}"
+
+        board.push(move)
+        central_pawn_push = (
+            moving_piece.piece_type == chess.PAWN
+            and move.to_square in {chess.D4, chess.E4, chess.D5, chess.E5}
+        )
+        if board.is_checkmate():
+            line = (
+                f"What a finish—{player} plays the {piece_name} to {target}, "
+                "and that's checkmate"
+            )
+        elif board.is_check():
+            line = f"And that comes with check: {player} {description}"
+        elif is_castling:
+            line = f"{player} castles {direction}, getting the king to safety"
+        elif index == 0 and central_pawn_push:
+            line = f"{player} opens with {target}, taking space in the center"
+        elif index == 1 and central_pawn_push:
+            line = f"{player} meets that with {target}, contesting the center"
+        elif is_capture:
+            line = f"{player} {description}"
+        elif moving_piece.piece_type in {chess.KNIGHT, chess.BISHOP}:
+            if board.fullmove_number <= 10:
+                move_descriptions = (
+                    f"A natural developing move, bringing the {piece_name} to {target}",
+                    f"A useful square for the {piece_name}, heading to {target}",
+                    f"The {piece_name} joins the action on {target}",
+                    f"Good development, with the {piece_name} coming to {target}",
+                )
+                line = move_descriptions[index % len(move_descriptions)]
+            else:
+                line = f"{player} improves the position with {description}"
+        elif moving_piece.piece_type == chess.PAWN:
+            if central_pawn_push:
+                line = f"A useful central push from {player}, with the pawn going to {target}"
+            else:
+                line = f"{player} makes a quiet pawn move to {target}"
+        else:
+            line = f"{player} brings the {piece_name} over to {target}"
+
+        if not (board.is_check() or is_capture or is_castling):
+            target_piece_values = {
+                chess.PAWN: 1,
+                chess.KNIGHT: 3,
+                chess.BISHOP: 3,
+                chess.ROOK: 5,
+                chess.QUEEN: 9,
+                chess.KING: 10,
+            }
+            attacked_pieces = [
+                (target_piece_values[piece.piece_type], square, piece)
+                for square in board.attacks(move.to_square)
+                if (piece := board.piece_at(square)) is not None
+                and piece.color != side
+                and piece.piece_type != chess.KING
+            ]
+            if attacked_pieces:
+                _, attacked_square, attacked_piece = max(attacked_pieces)
+                line += (
+                    f", putting pressure on the "
+                    f"{chess.piece_name(attacked_piece.piece_type)} on "
+                    f"{chess.square_name(attacked_square)}"
+                )
+
+        label = annotations[index] if index < len(annotations) else None
+        if label in notable_labels:
+            line += (
+                f". Stockfish suggests {notable_labels[label]}, but that is only "
+                "an engine estimate"
+            )
+        commentary.append(line + ".")
+    return commentary
+
+
+def create_move_commentary_audio(
+    game: chess.pgn.Game, annotations: list[str | None]
+) -> list[bytes]:
+    lines = build_move_commentary_lines(game, annotations)
+    if not lines:
+        return []
+
+    model = os.getenv("PIPER_MODEL", "/opt/piper/en_US-lessac-medium.onnx")
+    length_scale = os.getenv("PIPER_LENGTH_SCALE", "0.95")
+    with tempfile.TemporaryDirectory(prefix="chesscast-moves-") as directory:
+        output_dir = Path(directory)
+        subprocess.run(
+            [
+                "piper", "--model", model, "--length_scale", length_scale,
+                "--sentence-silence", "0.15",
+                "--output-dir", str(output_dir),
+                "--output-dir-naming", "timestamp",
+            ],
+            input="\n".join(lines),
+            text=True,
+            check=True,
+            capture_output=True,
+            timeout=180,
+        )
+        wav_files = sorted(output_dir.glob("*.wav"), key=lambda path: path.name)
+        if len(wav_files) != len(lines):
+            raise RuntimeError(
+                f"Piper created {len(wav_files)} move clips for {len(lines)} moves"
+            )
+        audio = [_wav_to_pcm(path) for path in wav_files]
+
+    if any(not clip for clip in audio):
+        raise RuntimeError("Local speech synthesis produced an empty move clip")
+    logger.info("Generated synchronized narration for %d moves", len(audio))
+    return audio
 
 
 def create_spoken_review(

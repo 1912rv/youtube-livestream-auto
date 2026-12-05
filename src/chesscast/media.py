@@ -39,6 +39,7 @@ WIDTH, HEIGHT, BOARD_SIZE = (
 )
 BACKGROUND = Path(os.getenv("CHESSCAST_BACKGROUND", "/app/assets/chess_live_thumbnail.png"))
 PLAYER_DIR = Path(os.getenv("CHESSCAST_PLAYER_DIR", "/app/assets/players"))
+FLAG_DIR = Path(os.getenv("CHESSCAST_FLAG_DIR", "/output/player-flags"))
 FONT_DIR = "/usr/share/fonts/truetype/dejavu"
 MOVE_LABEL_COLORS = {
     "BRILLIANT": "#13b8a6",
@@ -178,6 +179,29 @@ def _move_quality_label(quality: str | None) -> str:
     if quality == "BOOK":
         return "BOOK MOVE: FIRST 3 FULL MOVES"
     return f"ENGINE EST: {quality.title()}"
+
+
+def _draw_country_flag(
+    image: Image.Image,
+    country_code: str | None,
+    xy: tuple[int, int],
+    size: tuple[int, int],
+) -> None:
+    if country_code is None or not re.fullmatch(r"[a-z]{2}", country_code):
+        return
+    try:
+        flag = Image.open(FLAG_DIR / f"{country_code}.png").convert("RGB")
+    except OSError:
+        return
+    flag = ImageOps.contain(flag, size)
+    left = xy[0] + (size[0] - flag.width) // 2
+    top = xy[1] + (size[1] - flag.height) // 2
+    image.paste(flag, (left, top))
+    ImageDraw.Draw(image).rectangle(
+        (left, top, left + flag.width - 1, top + flag.height - 1),
+        outline="#82919c",
+        width=1,
+    )
 
 
 def _move_history_lines(board: chess.Board, moves_per_line: int = 2) -> list[str]:
@@ -421,6 +445,8 @@ def _landscape_scene(
     evaluation: tuple[int | None, int | None] | None = None,
     opening: str = "",
     status: str | None = None,
+    white_country_code: str | None = None,
+    black_country_code: str | None = None,
 ) -> Image.Image:
     try:
         image = Image.open(BACKGROUND).convert("RGB")
@@ -492,11 +518,13 @@ def _landscape_scene(
     portrait(black, (968, 174), 140)
     draw.text((242, 345), "WHITE", font=small, fill="#d4f35b", anchor="mt")
     draw.text((242, 376), white[:24].upper(), font=tag, fill="#f5f3ed", anchor="mt")
+    _draw_country_flag(image, white_country_code, (82, 356), (44, 29))
     draw.text((1038, 345), "BLACK", font=small, fill="#d4f35b", anchor="mt")
     black_names = [name.strip() for name in black.split("/")]
     for index, name in enumerate(black_names[:2]):
         draw.text((1038, 376 + index * 34), name[:24].upper(), font=tag,
                   fill="#f5f3ed", anchor="mt")
+    _draw_country_flag(image, black_country_code, (1154, 356), (44, 29))
     if len(black_names) > 1:
         draw.text((1038, 451), "PLAYED AS A TEAM", font=small,
                   fill="#aab7ba", anchor="mt")
@@ -560,6 +588,8 @@ def _vertical_scene(
     evaluation: tuple[int | None, int | None] | None = None,
     opening: str = "",
     status: str | None = None,
+    white_country_code: str | None = None,
+    black_country_code: str | None = None,
 ) -> Image.Image:
     image = Image.new("RGB", (VERTICAL_WIDTH, VERTICAL_HEIGHT), "#111820")
     draw = ImageDraw.Draw(image)
@@ -600,16 +630,25 @@ def _vertical_scene(
             draw.text((xy[0] + size // 2, xy[1] + size // 2), initials,
                       font=label_font, fill="#111a1d", anchor="mm")
 
-    def player_row(name: str, color_name: str, top: int) -> None:
+    def player_row(
+        name: str, color_name: str, top: int, country_code: str | None
+    ) -> None:
         draw.rounded_rectangle((45, top, VERTICAL_WIDTH - 45, top + 100), radius=12,
                                fill="#1c292c")
         portrait(name, (64, top + 12), 76)
         draw.text((158, top + 14), color_name, font=small_font,
                   fill="#d4f35b")
-        draw.text((158, top + 42), name.upper()[:35], font=player_font,
+        fitted_player_font = _fit_font(
+            draw, name.upper(), VERTICAL_WIDTH - 285, player_font.size,
+            minimum=14,
+        )
+        draw.text((158, top + 42), name.upper(), font=fitted_player_font,
                   fill="#f5f3ed")
+        _draw_country_flag(
+            image, country_code, (VERTICAL_WIDTH - 105, top + 35), (44, 29)
+        )
 
-    player_row(black, "BLACK", 120)
+    player_row(black, "BLACK", 120, black_country_code)
     board_x = (VERTICAL_WIDTH - VERTICAL_BOARD_SIZE) // 2
     board_y = 242
     svg = chess.svg.board(board, size=VERTICAL_BOARD_SIZE, lastmove=last_move,
@@ -659,7 +698,7 @@ def _vertical_scene(
         draw.text((VERTICAL_WIDTH // 2, 915 + index * 17), history,
                   font=history_font, fill="#f5f3ed", anchor="mt")
 
-    player_row(white, "WHITE", 970)
+    player_row(white, "WHITE", 970, white_country_code)
     if next_info:
         next_title, next_white, next_black = next_info
         draw.rounded_rectangle((45, 1080, VERTICAL_WIDTH - 45, 1180), radius=12,
@@ -699,6 +738,8 @@ def _scene(
     opening: str = "",
     status: str | None = None,
     recap: GameRecap | None = None,
+    white_country_code: str | None = None,
+    black_country_code: str | None = None,
 ) -> Image.Image:
     selected_layout = layout or STREAM_LAYOUT
     if selected_layout not in {"vertical", "landscape"}:
@@ -710,7 +751,8 @@ def _scene(
         )
     renderer = _vertical_scene if selected_layout == "vertical" else _landscape_scene
     return renderer(title, white, black, board, last_move, subtitle, next_info,
-                    quality, evaluation, opening, status)
+                    quality, evaluation, opening, status, white_country_code,
+                    black_country_code)
 
 
 def create_thumbnail(
@@ -759,6 +801,8 @@ class LiveOutput:
         self.frame_lock = threading.Lock()
         self.board = chess.Board()
         self.white, self.black = "Paul Morphy", "Duke Karl / Count Isouard"
+        self.white_country_code: str | None = None
+        self.black_country_code: str | None = None
         self.last_move: chess.Move | None = None
         self.quality: str | None = None
         self.evaluation: tuple[int | None, int | None] | None = None
@@ -825,9 +869,13 @@ class LiveOutput:
                last_move: chess.Move | None, title: str | None = None,
                subtitle: str | None = None, quality: str | None = None,
                evaluation: tuple[int | None, int | None] | None = None,
-               opening: str | None = None) -> None:
+               opening: str | None = None,
+               white_country_code: str | None = None,
+               black_country_code: str | None = None) -> None:
         with self.frame_lock:
             self.board, self.white, self.black = board.copy(), white, black
+            self.white_country_code = white_country_code
+            self.black_country_code = black_country_code
             self.last_move = last_move
             if self.status is not None:
                 self.status = None
@@ -849,7 +897,8 @@ class LiveOutput:
             self.frame = _scene(self.title, white, black, self.board, last_move,
                                 self.subtitle, self.next_info, self.quality,
                                 self.layout, self.evaluation, self.opening,
-                                self.status, self.recap).tobytes()
+                                self.status, self.recap, self.white_country_code,
+                                self.black_country_code).tobytes()
 
     def set_next_game(self, title: str, white: str, black: str) -> None:
         with self.frame_lock:
@@ -857,7 +906,9 @@ class LiveOutput:
             self.frame = _scene(self.title, self.white, self.black, self.board,
                                 self.last_move, self.subtitle, self.next_info,
                                 self.quality, self.layout, self.evaluation,
-                                self.opening, self.status, self.recap).tobytes()
+                                self.opening, self.status, self.recap,
+                                white_country_code=self.white_country_code,
+                                black_country_code=self.black_country_code).tobytes()
 
     def set_status(self, status: str | None) -> None:
         with self.frame_lock:
@@ -866,6 +917,7 @@ class LiveOutput:
                 self.title, self.white, self.black, self.board, self.last_move,
                 self.subtitle, self.next_info, self.quality, self.layout,
                 self.evaluation, self.opening, self.status, self.recap,
+                self.white_country_code, self.black_country_code,
             ).tobytes()
 
     def show_recap(
@@ -883,6 +935,8 @@ class LiveOutput:
                 self.title, self.white, self.black, self.board, self.last_move,
                 self.subtitle, self.next_info, self.quality, self.layout,
                 self.evaluation, self.opening, recap=self.recap,
+                white_country_code=self.white_country_code,
+                black_country_code=self.black_country_code,
             ).tobytes()
 
     def enqueue_voice(self, pcm_audio: bytes) -> float:

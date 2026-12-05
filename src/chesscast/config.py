@@ -43,7 +43,9 @@ class Settings:
                 else f"{vertical_ingest}/{vertical_value}"
             )
 
-        default_music = Path(__file__).resolve().parents[2] / "assets" / "chesscast_theme.wav"
+        default_music = (
+            Path(__file__).resolve().parents[2] / "assets" / "chesscast_calm_piano.wav"
+        )
         music_file = Path(os.getenv("MUSIC_FILE", str(default_music))).expanduser()
         if not music_file.is_file():
             raise ValueError(f"MUSIC_FILE does not point to a readable file: {music_file}")

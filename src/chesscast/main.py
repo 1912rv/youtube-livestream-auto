@@ -14,7 +14,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from urllib.parse import quote
 
@@ -24,12 +24,14 @@ import requests
 from PIL import Image, ImageStat
 
 from chesscast.config import Settings
-from chesscast.media import GameRecap, LiveOutput, create_thumbnail
+from chesscast.media import AUDIO_CHUNK_SECONDS, GameRecap, LiveOutput, create_thumbnail
 from chesscast.metadata import make_metadata
 from chesscast.move_quality import analyze_game
 from chesscast.spoken_analysis import (
     build_local_game_summary,
     create_local_spoken_review,
+    create_game_introduction_audio,
+    create_move_commentary_audio,
     create_spoken_review,
     spoken_analysis_enabled,
 )
@@ -57,8 +59,32 @@ logging.basicConfig(level=logging.INFO, handlers=[_log_handler])
 logger = logging.getLogger(__name__)
 GAME_DIR = Path(os.getenv("HISTORICAL_GAME_DIR", "/games"))
 PLAYER_DIR = Path(os.getenv("CHESSCAST_PLAYER_DIR", "/app/assets/players"))
+FLAG_DIR = Path(os.getenv("CHESSCAST_FLAG_DIR", "/output/player-flags"))
 PORTRAIT_API = "https://commons.wikimedia.org/w/api.php"
+FLAG_URL = "https://flagcdn.com/w80/{country_code}.png"
 COMMONS_HEADERS = {"User-Agent": "Chesscast/1.0 (historical chess replay)"}
+GAME_START_DELAY_SECONDS = 2.0
+FIDE_COUNTRY_CODES = {
+    "ARG": "ar", "ARM": "am", "AUS": "au", "AUT": "at", "AZE": "az",
+    "BEL": "be", "BLR": "by", "BRA": "br", "BUL": "bg", "CAN": "ca",
+    "CHN": "cn", "COL": "co", "CRO": "hr", "CUB": "cu", "CZE": "cz",
+    "DEN": "dk", "ESP": "es", "EST": "ee", "FIN": "fi", "FRA": "fr",
+    "GEO": "ge", "GER": "de", "GRE": "gr", "HUN": "hu", "IND": "in",
+    "IRL": "ie", "ISR": "il", "ITA": "it", "JPN": "jp", "KAZ": "kz",
+    "KOR": "kr", "LAT": "lv", "LTU": "lt", "MDA": "md", "MEX": "mx",
+    "MKD": "mk", "MNE": "me", "NED": "nl", "NOR": "no", "PER": "pe",
+    "POL": "pl", "POR": "pt", "ROU": "ro", "RUS": "ru", "SLO": "si",
+    "SRB": "rs", "SUI": "ch", "SVK": "sk", "SWE": "se", "TUR": "tr",
+    "UKR": "ua", "USA": "us", "UZB": "uz",
+}
+COUNTRY_NAMES = {
+    "ARMENIA": "am", "AZERBAIJAN": "az", "CHINA": "cn", "FRANCE": "fr",
+    "GERMANY": "de", "INDIA": "in", "KAZAKHSTAN": "kz",
+    "NETHERLANDS": "nl", "NORWAY": "no", "POLAND": "pl",
+    "RUSSIA": "ru", "RUSSIANFEDERATION": "ru", "SPAIN": "es",
+    "SWITZERLAND": "ch", "UKRAINE": "ua", "UNITEDSTATES": "us",
+    "UNITEDSTATESOFAMERICA": "us", "UZBEKISTAN": "uz",
+}
 GAME_CACHE_DIR = Path(os.getenv("HISTORICAL_GAME_CACHE", "/output/historical-games"))
 GAME_HISTORY_PATH = Path(os.getenv("HISTORICAL_GAME_HISTORY", "/output/historical-games.seen"))
 PLAYER_CREDITS_PATH = Path(os.getenv("PLAYER_CREDITS_FILE", "/output/player-image-credits.md"))
@@ -81,6 +107,8 @@ class PreparedGame:
     game: chess.pgn.Game
     white: str
     black: str
+    white_country_code: str | None
+    black_country_code: str | None
     title: str
     subtitle: str
     annotations: list[str | None]
@@ -107,6 +135,40 @@ def _player_slug(name: str) -> str:
 def _portrait_search_name(name: str) -> str:
     parts = [part.strip() for part in name.split(",", 1)]
     return " ".join(reversed(parts)) if len(parts) == 2 else name.strip()
+
+
+def _country_code_from_header(value: str) -> str | None:
+    raw_country = value.strip().upper()
+    if re.fullmatch(r"[A-Z]{2}", raw_country):
+        return raw_country.lower()
+    country_name = re.sub(r"[^A-Z]", "", raw_country)
+    return FIDE_COUNTRY_CODES.get(raw_country) or COUNTRY_NAMES.get(country_name)
+
+
+def _fetch_country_flag(country_code: str | None) -> None:
+    if country_code is None:
+        return
+    destination = FLAG_DIR / f"{country_code}.png"
+    if destination.is_file():
+        return
+    try:
+        response = requests.get(
+            FLAG_URL.format(country_code=country_code),
+            headers=COMMONS_HEADERS,
+            timeout=(3, 8),
+        )
+        response.raise_for_status()
+        with Image.open(BytesIO(response.content)) as flag:
+            flag.verify()
+        FLAG_DIR.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(response.content)
+        logger.info("Fetched PGN-identified country flag: %s", country_code.upper())
+    except (OSError, requests.RequestException, ValueError) as error:
+        logger.warning(
+            "Could not fetch PGN-identified country flag %s: %s",
+            country_code.upper(),
+            error,
+        )
 
 
 def _matches_player_portrait(name: str, title: str, description: str) -> bool:
@@ -205,6 +267,12 @@ def prepare_game(path: Path, analyze: bool = True) -> PreparedGame:
     game = load_game(path)
     white = game.headers.get("White", "White")
     black = game.headers.get("Black", "Black")
+    white_country_code = _country_code_from_header(
+        game.headers.get("WhiteCountry", "")
+    )
+    black_country_code = _country_code_from_header(
+        game.headers.get("BlackCountry", "")
+    )
     event = game.headers.get("Event", path.stem)
     title = {
         "Paris Opera House": "Morphy's Opera Game",
@@ -219,6 +287,8 @@ def prepare_game(path: Path, analyze: bool = True) -> PreparedGame:
     )
     _fetch_portrait(white)
     _fetch_portrait(black)
+    _fetch_country_flag(white_country_code)
+    _fetch_country_flag(black_country_code)
     if analyze:
         annotations, evaluations = analyze_game(game)
     else:
@@ -231,6 +301,8 @@ def prepare_game(path: Path, analyze: bool = True) -> PreparedGame:
         game=game,
         white=white,
         black=black,
+        white_country_code=white_country_code,
+        black_country_code=black_country_code,
         title=title,
         subtitle=subtitle,
         annotations=annotations,
@@ -452,34 +524,55 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
         )
     for output in outputs:
         output.update(current.game.board(), current.white, current.black, None,
-                      current.title, current.subtitle)
+                      current.title, current.subtitle,
+                      white_country_code=current.white_country_code,
+                      black_country_code=current.black_country_code)
     try:
         for output in outputs:
             output.start()
         current_annotations, current_evaluations = current_analysis.result()
         games_completed = 0
         while True:
-            spoken_review_future = (
-                executor.submit(
-                    create_spoken_review,
-                    current.game,
-                    current_annotations,
-                    current_evaluations,
-                )
-                if spoken_analysis_enabled()
-                else executor.submit(
-                    create_local_spoken_review,
-                    current.game,
-                    current_annotations,
-                    current_evaluations,
-                )
+            game_introduction_future = executor.submit(
+                create_game_introduction_audio,
+                current.game,
+            )
+            move_commentary_future = executor.submit(
+                create_move_commentary_audio,
+                current.game,
+                current_annotations,
             )
             logger.info("Playing %s: %s vs %s", current.title, current.white, current.black)
             board = current.game.board()
-            time.sleep(move_delay)
-            announced = announce_when_ready(next_game, outputs)
+            time.sleep(GAME_START_DELAY_SECONDS)
             played_san: list[str] = []
             moves = list(current.game.mainline_moves())
+            try:
+                game_introduction = game_introduction_future.result()
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                logger.exception(
+                    "Game introduction failed; continuing without the introduction"
+                )
+                game_introduction = b""
+            announced = announce_when_ready(next_game, outputs)
+            if game_introduction:
+                intro_durations = [
+                    output.enqueue_voice(game_introduction)
+                    for output in outputs
+                ]
+                intro_duration = max(intro_durations, default=0.0)
+                time.sleep(intro_duration + AUDIO_CHUNK_SECONDS)
+            try:
+                move_commentary = move_commentary_future.result()
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                logger.exception(
+                    "Move narration failed; continuing the replay without move audio"
+                )
+                move_commentary = [b""] * len(moves)
+            if len(move_commentary) != len(moves):
+                raise RuntimeError(
+                    "Move narration count does not match the game move count"
+                )
             for index, move in enumerate(moves):
                 san = board.san(move)
                 played_san.append(san)
@@ -491,12 +584,23 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
                 for output in outputs:
                     output.update(board, current.white, current.black, move,
                                   current.title, current.subtitle, quality,
-                                  evaluation, current.opening)
+                                  evaluation, current.opening,
+                                  current.white_country_code,
+                                  current.black_country_code)
                 logger.info("Historical replay: %s%s", san,
                             f" [{quality}]" if quality else "")
                 if not announced:
                     announced = announce_when_ready(next_game, outputs)
-                time.sleep(move_delay)
+                durations = [
+                    output.enqueue_voice(move_commentary[index])
+                    for output in outputs
+                ]
+                voice_duration = max(durations, default=0.0)
+                wait_duration = max(
+                    move_delay,
+                    voice_duration + AUDIO_CHUNK_SECONDS if voice_duration else 0.0,
+                )
+                time.sleep(wait_duration)
             games_completed += 1
             logger.info("Completed historical game %d%s", games_completed,
                         f"/{max_games}" if max_games else "")
@@ -571,6 +675,21 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
                     critical_move,
                     critical_quality,
                 )
+            spoken_review_future = (
+                executor.submit(
+                    create_spoken_review,
+                    current.game,
+                    current_annotations,
+                    current_evaluations,
+                )
+                if spoken_analysis_enabled()
+                else executor.submit(
+                    create_local_spoken_review,
+                    current.game,
+                    current_annotations,
+                    current_evaluations,
+                )
+            )
             logger.info("Final analysis summary: %s", analysis_summary)
             transition_deadline = time.monotonic() + transition_delay
             spoken_wait_seconds = max(
@@ -654,7 +773,9 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
             for output in outputs:
                 output.update(current.game.board(), current.white, current.black, None,
                               current.title, current.subtitle,
-                              opening=current.opening)
+                              opening=current.opening,
+                              white_country_code=current.white_country_code,
+                              black_country_code=current.black_country_code)
             current_annotations, current_evaluations = current_analysis.result()
     except KeyboardInterrupt:
         logger.info("Stopping archived game playlist")
