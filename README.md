@@ -24,6 +24,8 @@ The login command opens a headed browser; complete sign-in yourself and return t
 
 The broadcast includes a White/Black advantage indicator with evaluation and mate scores, up to the last eight half-moves, PGN opening and game-phase labels, turn and move number, and an explicit **Now Playing** matchup. After each game, the always-on encoders switch to a dedicated recap scene with the final position and result, a key move (or a clear no-tag fallback), an engine-estimate summary, and an **Up Next** matchup; the next game then starts automatically without restarting either stream. Move-quality tags and their board badges are explicitly presented as **engine estimates**, not authoritative human annotations. Player names come from the PGN. Country flags are shown only when the PGN supplies a recognized player-country tag; they are never inferred from names. When a valid country is present, its flag is downloaded and cached under `output/player-flags`. This repository does not currently integrate YouTube live chat, so viewer move submissions/countdowns and chat-based leaderboards are not enabled. Shorts clipping and channel-level content-pillar scheduling also remain separate publishing workflows.
 
+Each move also receives a short animated path from its source square to its destination square, followed by the move badge and the on-screen engine estimate.
+
 The default soundtrack is an original, calm piano loop with a light arpeggio, kept below the voice. Set `MUSIC_FILE` to use a different local audio track. When PGN `WhiteCountry` or `BlackCountry` values contain a recognized country code or supported country name, Chesscast caches and displays the matching flag; missing or unrecognized country metadata is left blank rather than guessed.
 
 Each game now opens with a spoken introduction using available PGN details such as event, players, year, site, and opening. The starting board is held for two seconds before the introduction stage; move narration is prepared in parallel so it does not hold up the opening. The board remains on the starting position until the introduction finishes. Short, varied move-by-move lines then describe the position in natural language, with restrained, clearly qualified Stockfish callouts on notable moves. The board holds on each move while its line plays; the full-game spoken recap follows at the end. Piper remains a synthetic voice, so the wording is more conversational but is not a human recording.
@@ -52,7 +54,7 @@ This records the two bundled games, with spoken game analysis in each recap, to 
 docker build -t chesscast:local .
 mkdir -p output
 docker run --rm --init \
-  -e HISTORICAL_MOVE_DELAY=0.4 \
+  -e HISTORICAL_MOVE_DELAY=15 \
   -e INTER_GAME_TRANSITION_SECONDS=5 \
   -v "$PWD/output:/output" \
   chesscast:local python -m chesscast.main \

@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -65,6 +66,30 @@ MOVE_BADGES = {
     "MISS": "MS",
     "BLUNDER": "BL",
 }
+
+
+def create_move_effect(kind: str) -> bytes:
+    if kind == "checkmate":
+        frequencies = (220.0, 329.63, 440.0)
+        duration = 1.4
+    elif kind == "check":
+        frequencies = (220.0, 277.18)
+        duration = 0.75
+    else:
+        frequencies = (330.0,)
+        duration = 0.18
+    samples = []
+    sample_count = int(AUDIO_RATE * duration)
+    for index in range(sample_count):
+        time_seconds = index / AUDIO_RATE
+        tone = sum(
+            math.sin(2 * math.pi * frequency * time_seconds)
+            for frequency in frequencies
+        ) / len(frequencies)
+        envelope = max(0.0, 1.0 - time_seconds / duration)
+        amplitude = int(12000 * tone * envelope)
+        samples.extend((amplitude, amplitude))
+    return struct.pack(f"<{len(samples)}h", *samples)
 
 
 @dataclass(frozen=True)
@@ -809,6 +834,8 @@ class LiveOutput:
         self.next_info: tuple[str, str, str] | None = None
         self.status: str | None = None
         self.recap: GameRecap | None = None
+        self.animation_move: chess.Move | None = None
+        self.animation_started = 0.0
         self.health_lock = threading.Lock()
         self.last_progress = 0.0
         self.audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=1200)
@@ -881,6 +908,8 @@ class LiveOutput:
             self.white_country_code = white_country_code
             self.black_country_code = black_country_code
             self.last_move = last_move
+            self.animation_move = last_move
+            self.animation_started = time.monotonic()
             if self.status is not None:
                 self.status = None
                 self.next_info = None
@@ -966,6 +995,43 @@ class LiveOutput:
                 logger.error("Encoder supervisor did not stop within 20 seconds")
                 return
         self.temp_dir.cleanup()
+
+    def _animated_frame(self, frame: bytes) -> bytes:
+        if self.animation_move is None:
+            return frame
+        elapsed = time.monotonic() - self.animation_started
+        if elapsed >= 1.2:
+            return frame
+        phase = min(1.0, elapsed / 1.2)
+        image = Image.frombytes("RGB", (self.width, self.height), frame)
+        draw = ImageDraw.Draw(image, "RGBA")
+        if self.layout == "landscape":
+            board_x, board_y, board_size = 450, 155, LANDSCAPE_BOARD_SIZE
+        else:
+            board_x = (self.width - VERTICAL_BOARD_SIZE) // 2
+            board_y = 242
+            board_size = VERTICAL_BOARD_SIZE
+        cell = board_size / 8
+
+        def square_center(square: chess.Square) -> tuple[float, float]:
+            file_number = chess.square_file(square)
+            rank_number = chess.square_rank(square)
+            return (
+                board_x + (file_number + 0.5) * cell,
+                board_y + (7 - rank_number + 0.5) * cell,
+            )
+
+        start = square_center(self.animation_move.from_square)
+        end = square_center(self.animation_move.to_square)
+        x = start[0] + (end[0] - start[0]) * phase
+        y = start[1] + (end[1] - start[1]) * phase
+        draw.line((*start, *end), fill=(212, 243, 91, 90), width=5)
+        draw.ellipse((x - 14, y - 14, x + 14, y + 14),
+                     fill=(212, 243, 91, 185), outline=(255, 255, 255, 230),
+                     width=3)
+        draw.ellipse((x - 5, y - 5, x + 5, y + 5),
+                     fill=(255, 255, 255, 245))
+        return image.tobytes()
 
     def _read_progress(self, stream: BinaryIO) -> None:
         last_output_time = -1
@@ -1133,6 +1199,7 @@ class LiveOutput:
                             )
                         with self.frame_lock:
                             frame = self.frame
+                        frame = self._animated_frame(frame)
                         self._write_fd(
                             video_descriptor, frame, timeout=10,
                             stop_event=self.stop_event,
