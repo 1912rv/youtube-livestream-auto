@@ -25,18 +25,10 @@ from PIL import Image, ImageStat
 from googleapiclient.errors import HttpError
 
 from chesscast.config import Settings, validate_rtmp_destination
-from chesscast.media import AUDIO_CHUNK_SECONDS, GameRecap, LiveOutput, create_thumbnail
+from chesscast.media import GameRecap, LiveOutput, create_thumbnail
 from chesscast.metadata import make_metadata
 from chesscast.move_quality import analyze_game
-from chesscast.spoken_analysis import (
-    build_move_commentary_lines,
-    build_local_game_summary,
-    create_local_spoken_review,
-    create_game_introduction_audio,
-    create_move_commentary_audio,
-    create_spoken_review,
-    spoken_analysis_enabled,
-)
+from chesscast.spoken_analysis import build_local_game_summary
 from chesscast.youtube import schedule_broadcast, start_broadcast_for_stream_key
 
 
@@ -813,50 +805,12 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
                         f"GAME {games_completed + 1}/{max_games} | VS {opponent}"
                     )
                 time.sleep(max(1.0, float(os.getenv("VIDEO_GAME_CARD_SECONDS", "2"))))
-            game_introduction_future = executor.submit(
-                create_game_introduction_audio,
-                current.game,
-            )
-            move_commentary_future = executor.submit(
-                create_move_commentary_audio,
-                current.game,
-                current_annotations,
-            )
             logger.info("Playing %s: %s vs %s", current.title, current.white, current.black)
             board = current.game.board()
             time.sleep(GAME_START_DELAY_SECONDS)
             played_san: list[str] = []
             moves = list(current.game.mainline_moves())
-            try:
-                game_introduction = game_introduction_future.result()
-            except (OSError, RuntimeError, subprocess.SubprocessError):
-                logger.exception(
-                    "Game introduction failed; continuing without the introduction"
-                )
-                game_introduction = b""
             announced = announce_when_ready(next_game, outputs)
-            if game_introduction:
-                intro_durations = [
-                    output.enqueue_voice(game_introduction)
-                    for output in outputs
-                ]
-                intro_duration = max(intro_durations, default=0.0)
-                time.sleep(intro_duration + AUDIO_CHUNK_SECONDS)
-            try:
-                move_commentary = move_commentary_future.result()
-            except (OSError, RuntimeError, subprocess.SubprocessError):
-                logger.exception(
-                    "Move narration failed; continuing the replay without move audio"
-                )
-                move_commentary = [b""] * len(moves)
-            commentary_lines = build_move_commentary_lines(
-                current.game, current_annotations
-            )
-            if len(commentary_lines) != len(moves):
-                raise RuntimeError(
-                    "Move commentary count does not match the game move count"
-                )
-            commentary_index = 0
             for index, move in enumerate(moves):
                 san = board.san(move)
                 played_san.append(san)
@@ -883,20 +837,7 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
                             f" [{quality}]" if quality else "")
                 if not announced:
                     announced = announce_when_ready(next_game, outputs)
-                if commentary_lines[index]:
-                    durations = [
-                        output.enqueue_voice(move_commentary[commentary_index])
-                        for output in outputs
-                    ]
-                    commentary_index += 1
-                else:
-                    durations = []
-                voice_duration = max(durations, default=0.0)
-                wait_duration = max(
-                    move_delay,
-                    voice_duration + AUDIO_CHUNK_SECONDS if voice_duration else 0.0,
-                )
-                time.sleep(wait_duration)
+                time.sleep(move_delay)
             games_completed += 1
             logger.info("Completed historical game %d%s", games_completed,
                         f"/{max_games}" if max_games else "")
@@ -971,76 +912,14 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
                     critical_move,
                     critical_quality,
                 )
-            spoken_review_future = (
-                executor.submit(
-                    create_spoken_review,
-                    current.game,
-                    current_annotations,
-                    current_evaluations,
-                )
-                if spoken_analysis_enabled()
-                else executor.submit(
-                    create_local_spoken_review,
-                    current.game,
-                    current_annotations,
-                    current_evaluations,
-                )
-            )
             logger.info("Final analysis summary: %s", analysis_summary)
             transition_deadline = time.monotonic() + transition_delay
-            spoken_wait_seconds = max(
-                1.0, float(os.getenv("SPOKEN_ANALYSIS_WAIT_SECONDS", "90"))
-            )
-            spoken_deadline = time.monotonic() + spoken_wait_seconds
-            spoken_resolved = spoken_review_future is None
-            audio_deadline = 0.0
             while True:
-                now = time.monotonic()
-                if spoken_review_future is not None and not spoken_resolved:
-                    if spoken_review_future.done():
-                        try:
-                            pcm_audio = spoken_review_future.result()
-                            if pcm_audio:
-                                durations = [
-                                    output.enqueue_voice(pcm_audio)
-                                    for output in outputs
-                                ]
-                                audio_deadline = time.monotonic() + max(durations)
-                                logger.info(
-                                    "Queued %.1fs of spoken game review",
-                                    max(durations),
-                                )
-                        except Exception:
-                            logger.exception("Spoken review failed")
-                            if spoken_analysis_enabled():
-                                try:
-                                    pcm_audio = create_local_spoken_review(
-                                        current.game,
-                                        current_annotations,
-                                        current_evaluations,
-                                    )
-                                    durations = [
-                                        output.enqueue_voice(pcm_audio)
-                                        for output in outputs
-                                    ]
-                                    audio_deadline = time.monotonic() + max(durations)
-                                    logger.warning(
-                                        "Used local narration after browser review failed"
-                                    )
-                                except (OSError, RuntimeError, subprocess.SubprocessError):
-                                    logger.exception("Local narration fallback failed")
-                        spoken_resolved = True
-                    elif now >= spoken_deadline:
-                        logger.warning(
-                            "Spoken review did not finish within %.0f seconds",
-                            spoken_wait_seconds,
-                        )
-                        spoken_resolved = True
                 if not announced:
                     announced = announce_when_ready(next_game, outputs)
-                deadline = max(transition_deadline, audio_deadline + 0.5)
+                deadline = transition_deadline
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 and spoken_resolved:
+                if remaining <= 0:
                     break
                 time.sleep(min(0.25, remaining) if remaining > 0 else 0.25)
             if max_games and games_completed >= max_games:

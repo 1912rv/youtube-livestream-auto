@@ -848,28 +848,16 @@ class LiveOutput:
             "-thread_queue_size", "8", "-f", "rawvideo", "-pix_fmt", "rgb24",
             "-video_size", f"{self.width}x{self.height}", "-framerate", str(FPS),
             "-i", str(self.video_fifo),
-            "-thread_queue_size", "32", "-f", "s16le", "-ar", str(AUDIO_RATE),
-            "-ac", str(AUDIO_CHANNELS), "-i", "pipe:0",
             "-thread_queue_size", "8", "-stream_loop", "-1", "-re",
             "-i", self.music_file,
-            "-filter_complex",
-            f"[1:a]volume={self.voice_volume},asplit=2[voice][voice_sidechain];"
-            f"[2:a]volume={self.music_volume},highpass=f=80,lowpass=f=9000,"
-            "equalizer=f=500:t=q:w=1:g=-2,"
-            "equalizer=f=3000:t=q:w=1:g=1,"
-            "acompressor=threshold=0.08:ratio=3:attack=20:release=250,"
-            "loudnorm=I=-18:LRA=7:TP=-1.5[music];"
-            "[music][voice_sidechain]"
-            "sidechaincompress=threshold=0.025:ratio=6:attack=20:release=500[ducked];"
-            "[voice][ducked]amix=inputs=2:duration=longest:dropout_transition=0:"
-            "normalize=0,alimiter=limit=0.95[aout]",
-            "-map", "0:v:0", "-map", "[aout]", "-c:v", "libx264",
+            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264",
             "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
             "-r", str(FPS), "-g", str(FPS * 2), "-b:v", "2500k",
             "-minrate", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
             "-color_primaries", "bt709", "-color_trc", "bt709",
             "-colorspace", "bt709", "-color_range", "tv",
             "-x264-params", "nal-hrd=cbr:force-cfr=1",
+            "-af", f"volume={self.music_volume},alimiter=limit=0.95",
             "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
             "-progress", "pipe:1", "-nostats", "-shortest",
         ]
@@ -975,22 +963,7 @@ class LiveOutput:
             ).tobytes()
 
     def enqueue_voice(self, pcm_audio: bytes) -> float:
-        if not pcm_audio:
-            return 0.0
-        chunks = [
-            pcm_audio[index:index + AUDIO_CHUNK_BYTES]
-            for index in range(0, len(pcm_audio), AUDIO_CHUNK_BYTES)
-        ]
-        for chunk in chunks:
-            if len(chunk) < AUDIO_CHUNK_BYTES:
-                chunk += bytes(AUDIO_CHUNK_BYTES - len(chunk))
-            while not self.stop_event.is_set():
-                try:
-                    self.audio_queue.put(chunk, timeout=0.1)
-                    break
-                except queue.Full:
-                    continue
-        return len(pcm_audio) / (AUDIO_RATE * AUDIO_CHANNELS * 2)
+        return 0.0
 
     def enqueue_effect(self, effect: str) -> float:
         if effect not in {"move", "check", "checkmate"}:
@@ -1226,8 +1199,6 @@ class LiveOutput:
         interval = 1 / FPS
         while not self.stop_event.is_set():
             process: subprocess.Popen[bytes] | None = None
-            audio_stop = threading.Event()
-            audio_writer: threading.Thread | None = None
             try:
                 process = subprocess.Popen(
                     self._command(),
@@ -1237,6 +1208,8 @@ class LiveOutput:
                     bufsize=0,
                 )
                 self.process = process
+                if process.stdin is not None:
+                    process.stdin.close()
                 with self.health_lock:
                     self.last_progress = time.monotonic()
                 threading.Thread(
@@ -1274,13 +1247,6 @@ class LiveOutput:
                             stop_event=self.stop_event,
                             finish_on_stop=True,
                         )
-                        if audio_writer is None:
-                            audio_writer = threading.Thread(
-                                target=self._write_audio,
-                                args=(process, audio_stop),
-                                daemon=True,
-                            )
-                            audio_writer.start()
                         next_frame += interval
                         self.stop_event.wait(max(0, next_frame - time.monotonic()))
                         if time.monotonic() - healthy_since >= 60:
@@ -1292,9 +1258,6 @@ class LiveOutput:
                 if not self.stop_event.is_set():
                     logger.warning("FFmpeg output will restart: %s", error)
             finally:
-                audio_stop.set()
-                if audio_writer is not None:
-                    audio_writer.join(timeout=2)
                 if process is not None:
                     self._stop_process(process, graceful=self.stop_event.is_set())
                 self.process = None

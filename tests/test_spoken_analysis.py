@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import os
-import queue
-import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -183,41 +181,18 @@ class SpokenAnalysisTests(unittest.TestCase):
         synthesize.assert_called_once_with("A lively historical game.")
         self.assertEqual(audio_duration_seconds(pcm), 0.3)
 
-    def test_live_output_mixes_voice_input_and_queues_pcm(self) -> None:
+    def test_live_output_uses_music_only_audio(self) -> None:
         output = LiveOutput(
             "rtmp://localhost/live/key", "Test", "music.wav", 0.22,
             layout="landscape",
         )
         self.addCleanup(output.stop)
         pcm = bytes(AUDIO_CHUNK_BYTES + 2)
-        duration = output.enqueue_voice(pcm)
-        self.assertAlmostEqual(duration, len(pcm) / (44_100 * 2 * 2))
-        self.assertEqual(output.audio_queue.qsize(), 2)
+        self.assertEqual(output.enqueue_voice(pcm), 0)
         command = output._command()
         self.assertIn(str(output.video_fifo), command)
-        self.assertIn("-filter_complex", command)
-        audio_filter = command[command.index("-filter_complex") + 1]
-        self.assertIn("sidechaincompress", audio_filter)
-        self.assertIn("highpass=f=80,lowpass=f=9000", audio_filter)
-        self.assertIn("amix=inputs=2", audio_filter)
-
-    def test_voice_enqueue_waits_for_queue_capacity(self) -> None:
-        output = LiveOutput(
-            "rtmp://localhost/live/key", "Test", "music.wav", 0.22,
-            layout="landscape",
-        )
-        self.addCleanup(output.stop)
-        output.audio_queue = queue.Queue(maxsize=1)
-        pcm = bytes(AUDIO_CHUNK_BYTES * 2)
-
-        writer = threading.Thread(target=output.enqueue_voice, args=(pcm,))
-        writer.start()
-        writer.join(timeout=0.05)
-
-        self.assertTrue(writer.is_alive())
-        output.audio_queue.get_nowait()
-        writer.join(timeout=1)
-        self.assertFalse(writer.is_alive())
+        self.assertNotIn("pipe:0", command)
+        self.assertIn("1:a:0", command)
 
     def test_live_output_can_record_a_local_mp4_without_rtmp(self) -> None:
         output_path = Path("/tmp/chesscast-test-preview.mp4")
