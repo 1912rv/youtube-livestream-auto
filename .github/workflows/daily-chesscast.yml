@@ -49,6 +49,10 @@ jobs:
       YOUTUBE_VERTICAL_RTMP_URL: ${{ secrets.YOUTUBE_VERTICAL_RTMP_URL }}
       YOUTUBE_STREAM_URL: rtmp://a.rtmp.youtube.com/live2
       YOUTUBE_VERTICAL_STREAM_URL: rtmp://a.rtmp.youtube.com/live2
+      YOUTUBE_AUTO_START_BROADCAST: "true"
+      YOUTUBE_OAUTH_CLIENT_ID: ${{ secrets.YOUTUBE_OAUTH_CLIENT_ID }}
+      YOUTUBE_OAUTH_CLIENT_SECRET: ${{ secrets.YOUTUBE_OAUTH_CLIENT_SECRET }}
+      YOUTUBE_OAUTH_REFRESH_TOKEN: ${{ secrets.YOUTUBE_OAUTH_REFRESH_TOKEN }}
       HISTORICAL_MOVE_DELAY: "10"
       STOCKFISH_DEPTH: "22"
       MAX_GAMES: ${{ inputs.max_games || '100' }}
@@ -124,6 +128,10 @@ jobs:
             --env YOUTUBE_VERTICAL_RTMP_URL \
             --env YOUTUBE_STREAM_URL \
             --env YOUTUBE_VERTICAL_STREAM_URL \
+            --env YOUTUBE_AUTO_START_BROADCAST \
+            --env YOUTUBE_OAUTH_CLIENT_ID \
+            --env YOUTUBE_OAUTH_CLIENT_SECRET \
+            --env YOUTUBE_OAUTH_REFRESH_TOKEN \
             --env HISTORICAL_MOVE_DELAY \
             --env STOCKFISH_DEPTH \
             --env MAX_GAMES \

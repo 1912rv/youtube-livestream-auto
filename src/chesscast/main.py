@@ -22,6 +22,7 @@ import chess
 import chess.pgn
 import requests
 from PIL import Image, ImageStat
+from googleapiclient.errors import HttpError
 
 from chesscast.config import Settings, validate_rtmp_destination
 from chesscast.media import AUDIO_CHUNK_SECONDS, GameRecap, LiveOutput, create_thumbnail
@@ -35,7 +36,7 @@ from chesscast.spoken_analysis import (
     create_spoken_review,
     spoken_analysis_enabled,
 )
-from chesscast.youtube import schedule_broadcast
+from chesscast.youtube import schedule_broadcast, start_broadcast_for_stream_key
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -779,6 +780,18 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
     try:
         for output in outputs:
             output.start()
+        if os.getenv("YOUTUBE_AUTO_START_BROADCAST", "").strip().lower() in {
+            "1", "true", "yes", "on",
+        }:
+            try:
+                broadcast_id = start_broadcast_for_stream_key(
+                    settings.youtube_rtmp_url.rsplit("/", 1)[-1]
+                )
+                logger.info("Started YouTube broadcast %s", broadcast_id)
+            except (HttpError, OSError, RuntimeError, TimeoutError, ValueError) as error:
+                logger.warning(
+                    "Could not start YouTube broadcast automatically: %s", error
+                )
         for output in outputs:
             output.play_game_intro(
                 current.white,
@@ -1104,6 +1117,18 @@ def run_live_game(
         output.set_status(
             f"LIVE GAME | {username}" if live_game else f"LATEST GAME | {username}"
         )
+    if os.getenv("YOUTUBE_AUTO_START_BROADCAST", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }:
+        try:
+            broadcast_id = start_broadcast_for_stream_key(
+                settings.youtube_rtmp_url.rsplit("/", 1)[-1]
+            )
+            logger.info("Started YouTube broadcast %s", broadcast_id)
+        except (HttpError, OSError, RuntimeError, TimeoutError, ValueError) as error:
+            logger.warning(
+                "Could not start YouTube broadcast automatically: %s", error
+            )
     if not live_game:
         moves = list(game.mainline_moves())
         last_move = moves[-1] if moves else None

@@ -16,6 +16,21 @@ SCOPES = ["https://www.googleapis.com/auth/youtube"]
 def _youtube_client():
     client_secrets = Path(os.getenv("YOUTUBE_CLIENT_SECRETS", "client_secret.json"))
     token_path = Path(os.getenv("YOUTUBE_TOKEN_FILE", "/output/youtube-token.json"))
+    refresh_token = os.getenv("YOUTUBE_OAUTH_REFRESH_TOKEN", "").strip()
+    client_id = os.getenv("YOUTUBE_OAUTH_CLIENT_ID", "").strip()
+    client_secret = os.getenv("YOUTUBE_OAUTH_CLIENT_SECRET", "").strip()
+    if refresh_token and client_id and client_secret:
+        credentials = Credentials(
+            token=None,
+            refresh_token=refresh_token,
+            token_uri="https://oauth2.googleapis.com/token",
+            client_id=client_id,
+            client_secret=client_secret,
+            scopes=SCOPES,
+        )
+        credentials.refresh(Request())
+        return build("youtube", "v3", credentials=credentials, cache_discovery=False)
+
     if not client_secrets.is_file():
         raise ValueError(
             "Set YOUTUBE_CLIENT_SECRETS to a YouTube Data API OAuth client JSON "
@@ -41,6 +56,83 @@ def _youtube_client():
         token_path.write_text(credentials.to_json(), encoding="utf-8")
         token_path.chmod(0o600)
     return build("youtube", "v3", credentials=credentials, cache_discovery=False)
+
+
+def start_broadcast_for_stream_key(
+    stream_key: str, *, timeout_seconds: float = 60,
+) -> str:
+    """Transition the scheduled broadcast bound to a stream key to live."""
+    from time import monotonic, sleep
+
+    youtube = _youtube_client()
+    stream = None
+    request = youtube.liveStreams().list(part="id,cdn,status", mine=True, maxResults=50)
+    while request is not None:
+        result = request.execute()
+        for item in result.get("items", []):
+            ingestion = item.get("cdn", {}).get("ingestionInfo", {})
+            if ingestion.get("streamName") == stream_key:
+                stream = item
+                break
+        if stream:
+            break
+        request = youtube.liveStreams().list_next(request, result)
+    if stream is None:
+        raise ValueError(
+            "No YouTube live stream matches the configured stream key"
+        )
+
+    broadcast = None
+    request = youtube.liveBroadcasts().list(
+        part="id,snippet,status,contentDetails",
+        mine=True,
+        maxResults=50,
+    )
+    while request is not None:
+        result = request.execute()
+        for item in result.get("items", []):
+            if item.get("contentDetails", {}).get("boundStreamId") == stream["id"]:
+                lifecycle = item.get("status", {}).get("lifeCycleStatus")
+                if lifecycle in {"ready", "testStarting", "testing", "liveStarting"}:
+                    broadcast = item
+                    break
+        if broadcast:
+            break
+        request = youtube.liveBroadcasts().list_next(request, result)
+    if broadcast is None:
+        raise ValueError(
+            "No scheduled YouTube broadcast is bound to the configured stream key"
+        )
+
+    deadline = monotonic() + timeout_seconds
+    while monotonic() < deadline:
+        stream_status = youtube.liveStreams().list(
+            part="status", id=stream["id"], maxResults=1
+        ).execute()
+        items = stream_status.get("items", [])
+        status = items[0].get("status", {}).get("streamStatus") if items else None
+        if status == "active":
+            break
+        sleep(2)
+    else:
+        raise TimeoutError(
+            "YouTube did not report the configured stream as active"
+        )
+
+    lifecycle = broadcast.get("status", {}).get("lifeCycleStatus")
+    if lifecycle not in {"testing", "live"}:
+        youtube.liveBroadcasts().transition(
+            broadcastStatus="testing",
+            id=broadcast["id"],
+            part="id,status",
+        ).execute()
+    if lifecycle != "live":
+        youtube.liveBroadcasts().transition(
+            broadcastStatus="live",
+            id=broadcast["id"],
+            part="id,status",
+        ).execute()
+    return broadcast["id"]
 
 
 def schedule_broadcast(
