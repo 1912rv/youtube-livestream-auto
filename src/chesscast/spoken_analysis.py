@@ -582,6 +582,16 @@ def build_move_commentary_lines(
                 description += f", promoting to a {chess.piece_name(move.promotion)}"
 
         board.push(move)
+        label = annotations[index] if index < len(annotations) else None
+        should_comment = (
+            label in notable_labels
+            or board.is_check()
+            or is_capture
+            or is_castling
+        )
+        if not should_comment:
+            commentary.append("")
+            continue
         central_pawn_push = (
             moving_piece.piece_type == chess.PAWN
             and move.to_square in {chess.D4, chess.E4, chess.D5, chess.E5}
@@ -644,7 +654,6 @@ def build_move_commentary_lines(
                     f"{chess.square_name(attacked_square)}"
                 )
 
-        label = annotations[index] if index < len(annotations) else None
         if label in notable_labels:
             line += (
                 f". Stockfish suggests {notable_labels[label]}, but that is only "
@@ -661,7 +670,10 @@ def build_move_commentary_lines(
 def create_move_commentary_audio(
     game: chess.pgn.Game, annotations: list[str | None]
 ) -> list[bytes]:
-    lines = build_move_commentary_lines(game, annotations)
+    lines = [
+        line for line in build_move_commentary_lines(game, annotations)
+        if line
+    ]
     if not lines:
         return []
 
@@ -691,7 +703,7 @@ def create_move_commentary_audio(
 
     if any(not clip for clip in audio):
         raise RuntimeError("Local speech synthesis produced an empty move clip")
-    logger.info("Generated synchronized narration for %d moves", len(audio))
+    logger.info("Generated synchronized narration for %d important moves", len(audio))
     return audio
 
 

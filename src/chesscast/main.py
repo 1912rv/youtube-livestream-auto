@@ -29,6 +29,7 @@ from chesscast.media import AUDIO_CHUNK_SECONDS, GameRecap, LiveOutput, create_t
 from chesscast.metadata import make_metadata
 from chesscast.move_quality import analyze_game
 from chesscast.spoken_analysis import (
+    build_move_commentary_lines,
     build_local_game_summary,
     create_local_spoken_review,
     create_game_introduction_audio,
@@ -848,10 +849,14 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
                     "Move narration failed; continuing the replay without move audio"
                 )
                 move_commentary = [b""] * len(moves)
-            if len(move_commentary) != len(moves):
+            commentary_lines = build_move_commentary_lines(
+                current.game, current_annotations
+            )
+            if len(commentary_lines) != len(moves):
                 raise RuntimeError(
-                    "Move narration count does not match the game move count"
+                    "Move commentary count does not match the game move count"
                 )
+            commentary_index = 0
             for index, move in enumerate(moves):
                 san = board.san(move)
                 played_san.append(san)
@@ -878,10 +883,14 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
                             f" [{quality}]" if quality else "")
                 if not announced:
                     announced = announce_when_ready(next_game, outputs)
-                durations = [
-                    output.enqueue_voice(move_commentary[index])
-                    for output in outputs
-                ]
+                if commentary_lines[index]:
+                    durations = [
+                        output.enqueue_voice(move_commentary[commentary_index])
+                        for output in outputs
+                    ]
+                    commentary_index += 1
+                else:
+                    durations = []
                 voice_duration = max(durations, default=0.0)
                 wait_duration = max(
                     move_delay,

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import queue
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -86,13 +88,10 @@ class SpokenAnalysisTests(unittest.TestCase):
             sample_game(), ["BOOK", "BLUNDER"]
         )
         self.assertEqual(len(lines), len(list(sample_game().mainline_moves())))
-        self.assertEqual(
-            lines[0], "Paul Morphy opens with e4, taking space in the center."
-        )
-        self.assertIn("Duke Karl meets that with e5", lines[1])
-        self.assertIn("putting pressure on the pawn on e5", lines[2])
+        self.assertEqual(lines[0], "")
         self.assertIn("Stockfish suggests a possible blunder", lines[1])
         self.assertIn("that's checkmate", lines[-1])
+        self.assertTrue(any(lines))
 
     def test_move_commentary_adds_context_for_checks_and_captures(self) -> None:
         capture_game = chess.pgn.Game()
@@ -201,6 +200,24 @@ class SpokenAnalysisTests(unittest.TestCase):
         self.assertIn("sidechaincompress", audio_filter)
         self.assertIn("highpass=f=80,lowpass=f=16000", audio_filter)
         self.assertIn("amix=inputs=2", audio_filter)
+
+    def test_voice_enqueue_waits_for_queue_capacity(self) -> None:
+        output = LiveOutput(
+            "rtmp://localhost/live/key", "Test", "music.wav", 0.22,
+            layout="landscape",
+        )
+        self.addCleanup(output.stop)
+        output.audio_queue = queue.Queue(maxsize=1)
+        pcm = bytes(AUDIO_CHUNK_BYTES * 2)
+
+        writer = threading.Thread(target=output.enqueue_voice, args=(pcm,))
+        writer.start()
+        writer.join(timeout=0.05)
+
+        self.assertTrue(writer.is_alive())
+        output.audio_queue.get_nowait()
+        writer.join(timeout=1)
+        self.assertFalse(writer.is_alive())
 
     def test_live_output_can_record_a_local_mp4_without_rtmp(self) -> None:
         output_path = Path("/tmp/chesscast-test-preview.mp4")

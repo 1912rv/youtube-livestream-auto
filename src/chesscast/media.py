@@ -981,12 +981,15 @@ class LiveOutput:
             pcm_audio[index:index + AUDIO_CHUNK_BYTES]
             for index in range(0, len(pcm_audio), AUDIO_CHUNK_BYTES)
         ]
-        if self.audio_queue.qsize() + len(chunks) > self.audio_queue.maxsize:
-            raise RuntimeError("Spoken review exceeds the audio queue capacity")
         for chunk in chunks:
             if len(chunk) < AUDIO_CHUNK_BYTES:
                 chunk += bytes(AUDIO_CHUNK_BYTES - len(chunk))
-            self.audio_queue.put_nowait(chunk)
+            while not self.stop_event.is_set():
+                try:
+                    self.audio_queue.put(chunk, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
         return len(pcm_audio) / (AUDIO_RATE * AUDIO_CHANNELS * 2)
 
     def enqueue_effect(self, effect: str) -> float:
