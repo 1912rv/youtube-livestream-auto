@@ -854,7 +854,7 @@ class LiveOutput:
             "-i", self.music_file,
             "-filter_complex",
             f"[1:a]volume={self.voice_volume},asplit=2[voice][voice_sidechain];"
-            f"[2:a]volume={self.music_volume},highpass=f=80,lowpass=f=16000,"
+            f"[2:a]volume={self.music_volume},highpass=f=80,lowpass=f=9000,"
             "equalizer=f=500:t=q:w=1:g=-2,"
             "equalizer=f=3000:t=q:w=1:g=1,"
             "acompressor=threshold=0.08:ratio=3:attack=20:release=250,"

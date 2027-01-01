@@ -198,7 +198,7 @@ class SpokenAnalysisTests(unittest.TestCase):
         self.assertIn("-filter_complex", command)
         audio_filter = command[command.index("-filter_complex") + 1]
         self.assertIn("sidechaincompress", audio_filter)
-        self.assertIn("highpass=f=80,lowpass=f=16000", audio_filter)
+        self.assertIn("highpass=f=80,lowpass=f=9000", audio_filter)
         self.assertIn("amix=inputs=2", audio_filter)
 
     def test_voice_enqueue_waits_for_queue_capacity(self) -> None:
