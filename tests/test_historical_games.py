@@ -4,14 +4,14 @@ import chess.pgn
 from chesscast import main
 
 
-def _pgn(event: str) -> str:
+def _pgn(event: str, result: str = "1-0") -> str:
     return f"""[Event "{event}"]
 [Date "2026.01.01"]
 [White "Magnus Carlsen"]
 [Black "Opponent"]
-[Result "1-0"]
+[Result "{result}"]
 
-1. e4 e5 2. Nf3 Nc6 3. Bb5 1-0
+1. e4 e5 2. Nf3 Nc6 3. Bb5 {result}
 """
 
 
@@ -53,3 +53,16 @@ def test_fetch_archive_game_uses_newest_magnus_live_source(monkeypatch, tmp_path
     assert requested_urls[0] == (
         "https://api.chess.com/pub/player/magnuscarlsen/games/archives"
     )
+
+
+def test_game_files_require_results_and_prefer_decisive_games(monkeypatch, tmp_path):
+    (tmp_path / "draw.pgn").write_text(_pgn("Draw", "1/2-1/2"), encoding="utf-8")
+    (tmp_path / "decisive.pgn").write_text(_pgn("Decisive"), encoding="utf-8")
+    (tmp_path / "unknown.pgn").write_text(
+        _pgn("Unknown", "*"), encoding="utf-8"
+    )
+    monkeypatch.setattr(main, "GAME_DIR", tmp_path)
+
+    paths = main.game_files()
+
+    assert [path.name for path in paths] == ["decisive.pgn", "draw.pgn"]

@@ -66,7 +66,7 @@ class Settings:
                 )
 
         default_music = (
-            Path(__file__).resolve().parents[2] / "assets" / "chesscast_calm_piano.wav"
+            Path(__file__).resolve().parents[2] / "assets" / "chesscast_theme.wav"
         )
         music_file = Path(os.getenv("MUSIC_FILE", str(default_music))).expanduser()
         if not music_file.is_file():

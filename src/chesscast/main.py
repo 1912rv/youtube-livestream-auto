@@ -324,8 +324,16 @@ def game_signature(game: chess.pgn.Game) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+def game_has_result(game: chess.pgn.Game) -> bool:
+    return game.headers.get("Result") in {"1-0", "0-1", "1/2-1/2"}
+
+
+def game_is_draw(game: chess.pgn.Game) -> bool:
+    return game.headers.get("Result") == "1/2-1/2"
+
+
 def _cache_game(game: chess.pgn.Game) -> Path | None:
-    if game.errors or game.end().ply() == 0:
+    if game.errors or game.end().ply() == 0 or not game_has_result(game):
         return None
     signature = game_signature(game)
     GAME_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -383,6 +391,7 @@ def fetch_chesscom_magnus_game(
         )
         response.raise_for_status()
         archives = response.json().get("archives", [])
+        draw_fallback: Path | None = None
         for archive_url in reversed(archives[-3:]):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -398,15 +407,22 @@ def fetch_chesscom_magnus_game(
                 if not pgn_text:
                     continue
                 game = chess.pgn.read_game(StringIO(pgn_text))
-                if game is None:
+                if game is None or not game_has_result(game):
                     continue
                 signature = game_signature(game)
                 if signature in seen:
+                    continue
+                if game_is_draw(game):
+                    if draw_fallback is None:
+                        draw_fallback = _cache_game(game)
                     continue
                 path = _cache_game(game)
                 if path is not None:
                     logger.info("Fetched newest Magnus game from Chess.com")
                     return path
+        if draw_fallback is not None:
+            logger.info("Fetched a Magnus draw game because no decisive game was available")
+            return draw_fallback
     except (OSError, requests.RequestException, ValueError) as error:
         logger.warning(
             "Chess.com Magnus game source unavailable (%s)", type(error).__name__
@@ -428,6 +444,7 @@ def fetch_archive_game(seen: set[str]) -> Path | None:
         if path is not None:
             return path
     urls = configured_urls or list(DEFAULT_ARCHIVE_URLS)
+    draw_fallback: Path | None = None
     for url in urls:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -446,7 +463,7 @@ def fetch_archive_game(seen: set[str]) -> Path | None:
             response.raise_for_status()
             source = StringIO(response.text)
             while game := chess.pgn.read_game(source):
-                if game.errors or game.end().ply() == 0:
+                if game.errors or game.end().ply() == 0 or not game_has_result(game):
                     continue
                 if re.search(r"/Carlsen\.pgn(?:$|\?)", url, re.IGNORECASE):
                     year_text = game.headers.get("Date", "").split(".", 1)[0]
@@ -455,12 +472,19 @@ def fetch_archive_game(seen: set[str]) -> Path | None:
                 signature = game_signature(game)
                 if signature in seen:
                     continue
+                if game_is_draw(game):
+                    if draw_fallback is None:
+                        draw_fallback = _cache_game(game)
+                    continue
                 path = _cache_game(game)
                 if path is not None:
                     logger.info("Fetched a new archived game from public PGN source")
                     return path
         except (OSError, requests.RequestException, ValueError) as error:
             logger.warning("Historical PGN source unavailable (%s)", type(error).__name__)
+    if draw_fallback is not None:
+        logger.info("Fetched an archived draw game because no decisive game was available")
+        return draw_fallback
     return None
 
 
@@ -516,12 +540,17 @@ def prepare_next_game(
         if archive_path is not None:
             return prepare_game(archive_path, analyze=False)
 
+    candidates: list[tuple[bool, Path]] = []
     for offset in range(len(paths)):
         path = paths[(index + offset) % len(paths)]
-        signature = game_signature(load_game(path))
+        game = load_game(path)
+        signature = game_signature(game)
         if signature not in seen:
-            remember_game_signature(signature)
-            return prepare_game(path, analyze=False)
+            candidates.append((game_is_draw(game), path))
+    if candidates:
+        _, path = min(candidates, key=lambda candidate: (candidate[0], candidate[1].name))
+        remember_game_signature(game_signature(load_game(path)))
+        return prepare_game(path, analyze=False)
     return prepare_game(paths[index % len(paths)], analyze=False)
 
 
@@ -530,14 +559,21 @@ def game_files() -> list[Path]:
     for path in GAME_DIR.glob("*.pgn"):
         try:
             game = load_game(path)
-            if game.end().ply() == 0:
-                raise ValueError("PGN contains no moves")
+            if game.end().ply() == 0 or not game_has_result(game):
+                raise ValueError("PGN contains no moves or has no result")
         except (OSError, ValueError) as error:
             logger.warning("Skipping invalid PGN %s: %s", path.name, error)
             continue
         paths.append(path)
     priority = {"morphy-opera-1858.pgn": 0, "anderssen-immortal-1851.pgn": 1}
-    return sorted(paths, key=lambda path: (priority.get(path.name, 2), path.name))
+    return sorted(
+        paths,
+        key=lambda path: (
+            priority.get(path.name, 2),
+            game_is_draw(load_game(path)),
+            path.name,
+        ),
+    )
 
 
 def announce_when_ready(future: Future[PreparedGame], outputs: list[LiveOutput]) -> bool:

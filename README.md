@@ -34,7 +34,7 @@ Each game now opens with a spoken introduction using available PGN details such 
 
 Keep `.env` private. `YOUTUBE_RTMP_URL` (or `YOUTUBE_STREAM_KEY`) is the landscape stream key; `YOUTUBE_VERTICAL_RTMP_URL` is a separate vertical stream key. The two keys must not be identical. Both default to YouTube's primary ingest server. Set `YOUTUBE_STREAM_URL` or `YOUTUBE_VERTICAL_STREAM_URL` only if Studio gives a different ingest server. Full RTMP URLs must include a stream key after the ingest path. The app sends the same game, move labels, music, and next-game preview to both outputs, rendering 1280x720 landscape and 720x1280 portrait independently.
 
-Audio starts with the first video frame and is paced against a monotonic clock to limit drift. The bundled music is kept soft, lightly filtered, and automatically ducked under spoken reviews; adjust `MUSIC_VOLUME` in `.env` if needed (default `0.12`).
+Audio starts with the first video frame and is paced against a monotonic clock to limit drift. The bundled five-minute theme is kept soft, lightly filtered, and automatically ducked under spoken reviews; adjust `MUSIC_VOLUME` in `.env` if needed (default `0.12`). Set `MUSIC_FILE` to override the bundled theme.
 
 ```sh
 docker build -t chesscast:local .
