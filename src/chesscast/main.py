@@ -324,6 +324,96 @@ def game_signature(game: chess.pgn.Game) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+def _cache_game(game: chess.pgn.Game) -> Path | None:
+    if game.errors or game.end().ply() == 0:
+        return None
+    signature = game_signature(game)
+    GAME_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    path = GAME_CACHE_DIR / f"{signature}.pgn"
+    if path.exists():
+        try:
+            cached_game = load_game(path)
+            if cached_game.errors or game_signature(cached_game) != signature:
+                raise ValueError("Cached PGN does not match its filename")
+        except (OSError, ValueError):
+            logger.warning("Replacing invalid cached PGN: %s", path.name)
+            path.unlink(missing_ok=True)
+    if not path.exists():
+        exporter = chess.pgn.StringExporter(
+            headers=True, variations=False, comments=True
+        )
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=GAME_CACHE_DIR,
+            prefix=f".{signature}.", suffix=".tmp", delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            try:
+                temporary.write(game.accept(exporter) + "\n")
+                temporary.flush()
+                os.fsync(temporary.fileno())
+                os.replace(temporary_path, path)
+            finally:
+                temporary_path.unlink(missing_ok=True)
+    path.touch()
+    remember_game_signature(signature)
+    prune_game_cache()
+    return path
+
+
+def fetch_chesscom_magnus_game(
+    seen: set[str], *, deadline: float,
+) -> Path | None:
+    username = os.getenv("MAGNUS_CHESSCOM_USERNAME", "magnuscarlsen").strip()
+    if not username:
+        username = "magnuscarlsen"
+    archives_url = (
+        "https://api.chess.com/pub/player/"
+        f"{quote(username, safe='')}/games/archives"
+    )
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "Chesscast/1.0 (historical chess replay)",
+    }
+    try:
+        remaining = deadline - time.monotonic()
+        response = requests.get(
+            archives_url,
+            headers=headers,
+            timeout=(min(5, remaining), min(30, remaining)),
+        )
+        response.raise_for_status()
+        archives = response.json().get("archives", [])
+        for archive_url in reversed(archives[-3:]):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            response = requests.get(
+                archive_url,
+                headers=headers,
+                timeout=(min(5, remaining), min(30, remaining)),
+            )
+            response.raise_for_status()
+            for game_data in reversed(response.json().get("games", [])):
+                pgn_text = game_data.get("pgn")
+                if not pgn_text:
+                    continue
+                game = chess.pgn.read_game(StringIO(pgn_text))
+                if game is None:
+                    continue
+                signature = game_signature(game)
+                if signature in seen:
+                    continue
+                path = _cache_game(game)
+                if path is not None:
+                    logger.info("Fetched newest Magnus game from Chess.com")
+                    return path
+    except (OSError, requests.RequestException, ValueError) as error:
+        logger.warning(
+            "Chess.com Magnus game source unavailable (%s)", type(error).__name__
+        )
+    return None
+
+
 def fetch_archive_game(seen: set[str]) -> Path | None:
     deadline = time.monotonic() + max(
         1.0, float(os.getenv("GAME_LOAD_TIMEOUT_SECONDS", "120"))
@@ -333,6 +423,10 @@ def fetch_archive_game(seen: set[str]) -> Path | None:
         for value in os.getenv("HISTORICAL_PGN_URLS", "").split(",")
         if value.strip()
     ]
+    if not configured_urls:
+        path = fetch_chesscom_magnus_game(seen, deadline=deadline)
+        if path is not None:
+            return path
     urls = configured_urls or list(DEFAULT_ARCHIVE_URLS)
     for url in urls:
         remaining = deadline - time.monotonic()
@@ -343,8 +437,11 @@ def fetch_archive_game(seen: set[str]) -> Path | None:
             logger.warning("Ignoring non-HTTPS historical PGN source")
             continue
         try:
+            headers = {"User-Agent": "Chesscast/1.0 (historical chess replay)"}
             response = requests.get(
-                url, timeout=(min(5, remaining), min(30, remaining))
+                url,
+                headers=headers,
+                timeout=(min(5, remaining), min(30, remaining)),
             )
             response.raise_for_status()
             source = StringIO(response.text)
@@ -358,40 +455,10 @@ def fetch_archive_game(seen: set[str]) -> Path | None:
                 signature = game_signature(game)
                 if signature in seen:
                     continue
-                GAME_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                path = GAME_CACHE_DIR / f"{signature}.pgn"
-                if path.exists():
-                    try:
-                        cached_game = load_game(path)
-                        if (
-                            cached_game.errors
-                            or game_signature(cached_game) != signature
-                        ):
-                            raise ValueError("Cached PGN does not match its filename")
-                    except (OSError, ValueError):
-                        logger.warning("Replacing invalid cached PGN: %s", path.name)
-                        path.unlink(missing_ok=True)
-                if not path.exists():
-                    exporter = chess.pgn.StringExporter(
-                        headers=True, variations=False, comments=True
-                    )
-                    with tempfile.NamedTemporaryFile(
-                        mode="w", encoding="utf-8", dir=GAME_CACHE_DIR,
-                        prefix=f".{signature}.", suffix=".tmp", delete=False,
-                    ) as temporary:
-                        temporary_path = Path(temporary.name)
-                        try:
-                            temporary.write(game.accept(exporter) + "\n")
-                            temporary.flush()
-                            os.fsync(temporary.fileno())
-                            os.replace(temporary_path, path)
-                        finally:
-                            temporary_path.unlink(missing_ok=True)
-                path.touch()
-                remember_game_signature(signature)
-                prune_game_cache()
-                logger.info("Fetched a new archived game from public PGN source")
-                return path
+                path = _cache_game(game)
+                if path is not None:
+                    logger.info("Fetched a new archived game from public PGN source")
+                    return path
         except (OSError, requests.RequestException, ValueError) as error:
             logger.warning("Historical PGN source unavailable (%s)", type(error).__name__)
     return None
@@ -486,7 +553,7 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
                  max_games: int = 0, max_runtime_seconds: float = 0,
                  record_preview: Path | None = None,
                  bundled_only: bool = False) -> None:
-    move_delay = max(0.1, float(os.getenv("HISTORICAL_MOVE_DELAY", "8")))
+    move_delay = max(15.0, float(os.getenv("HISTORICAL_MOVE_DELAY", "15")))
     executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="game-prefetch")
     current_index = paths.index(first.path) if first.path in paths else -1
     current = first
@@ -530,9 +597,20 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
     try:
         for output in outputs:
             output.start()
+        if max_games > 1:
+            for output in outputs:
+                output.set_status("MAGNUS CARLSEN | LATEST VERIFIED GAMES")
+            time.sleep(max(3.0, float(os.getenv("VIDEO_INTRO_SECONDS", "5"))))
         current_annotations, current_evaluations = current_analysis.result()
         games_completed = 0
         while True:
+            opponent = current.black if current.white.lower() == "magnus carlsen" else current.white
+            if max_games > 1:
+                for output in outputs:
+                    output.set_status(
+                        f"GAME {games_completed + 1}/{max_games} | VS {opponent}"
+                    )
+                time.sleep(max(1.0, float(os.getenv("VIDEO_GAME_CARD_SECONDS", "2"))))
             game_introduction_future = executor.submit(
                 create_game_introduction_audio,
                 current.game,
@@ -749,6 +827,9 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
                 time.sleep(min(0.25, remaining) if remaining > 0 else 0.25)
             if max_games and games_completed >= max_games:
                 logger.info("Game limit reached; stopping outputs cleanly")
+                for output in outputs:
+                    output.set_status("SUBSCRIBE | LIKE | COMMENT YOUR FAVORITE GAME")
+                time.sleep(max(3.0, float(os.getenv("VIDEO_OUTRO_SECONDS", "8"))))
                 break
             if (max_runtime_seconds
                     and time.monotonic() - stream_started >= max_runtime_seconds):
@@ -819,9 +900,7 @@ def main() -> None:
         if not paths:
             raise ValueError(f"No historical PGN files found in {GAME_DIR}")
         seen = cached_game_signatures()
-        first_path = (
-            paths[0] if args.record_preview else fetch_archive_game(seen) or paths[0]
-        )
+        first_path = fetch_archive_game(seen) or paths[0]
         if first_path in paths:
             remember_game_signature(game_signature(load_game(first_path)))
         first = prepare_game(first_path, analyze=False)
@@ -858,7 +937,7 @@ def main() -> None:
         run_playlist(settings, paths, first, max_games=args.max_games,
                      max_runtime_seconds=args.max_runtime_seconds,
                      record_preview=args.record_preview,
-                     bundled_only=bool(args.record_preview))
+                     bundled_only=False)
     finally:
         clear_downloaded_game_cache()
 

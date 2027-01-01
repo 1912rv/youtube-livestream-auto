@@ -5,10 +5,18 @@ on:
     - cron: "30 12 * * *"
   workflow_dispatch:
     inputs:
-      max_games:
-        description: Number of complete games to stream (defaults to one for manual runs)
+      mode:
+        description: Run a live stream or generate a downloadable video preview
         required: true
-        default: 1
+        default: preview
+        type: choice
+        options:
+          - preview
+          - live
+      max_games:
+        description: Number of complete Magnus games to process
+        required: true
+        default: 10
         type: number
 
 permissions:
@@ -42,6 +50,7 @@ jobs:
             chesscast-history-${{ github.ref_name }}-
 
       - name: Validate stream secrets
+        if: github.event_name == 'schedule' || github.event.inputs.mode == 'live'
         shell: bash
         run: |
           if [[ -z "$YOUTUBE_RTMP_URL" || -z "$YOUTUBE_VERTICAL_RTMP_URL" ]]; then
@@ -52,7 +61,35 @@ jobs:
       - name: Build streamer
         run: docker build -t chesscast:local .
 
+      - name: Generate complete Magnus video preview
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'preview'
+        run: |
+          mkdir -p output
+          docker run --rm --init --name chesscast-preview \
+            --env HISTORICAL_MOVE_DELAY=15 \
+            --env INTER_GAME_TRANSITION_SECONDS=2 \
+            --env ENABLE_SPOKEN_ANALYSIS=false \
+            --env HISTORICAL_GAME_CACHE=/output/historical-games \
+            --env HISTORICAL_GAME_HISTORY=/output/historical-games.seen \
+            --env VIDEO_INTRO_SECONDS=5 \
+            --env VIDEO_GAME_CARD_SECONDS=2 \
+            --env VIDEO_OUTRO_SECONDS=8 \
+            -v "$PWD/output:/output" \
+            chesscast:local python -m chesscast.main \
+              --record-preview /output/magnus-latest-${MAX_GAMES}.mp4 \
+              --max-games "$MAX_GAMES"
+
+      - name: Upload Magnus video preview
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'preview'
+        uses: actions/upload-artifact@v4
+        with:
+          name: magnus-latest-${{ env.MAX_GAMES }}-video
+          path: output/magnus-latest-${{ env.MAX_GAMES }}.mp4
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Stream requested complete games
+        if: github.event_name == 'schedule' || github.event.inputs.mode == 'live'
         run: |
           mkdir -p output
           docker run --rm --init --name chesscast-daily --stop-timeout 60 \

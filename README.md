@@ -46,7 +46,7 @@ Stop the stream with `docker stop chesscast-live`. The generated YouTube thumbna
 
 ### Record a local two-game preview
 
-This records the two bundled games, with spoken game analysis in each recap, to an MP4 without RTMP keys or a YouTube broadcast. The shortened move delay makes the preview finish quickly; set it higher to watch the replay more slowly.
+This records the two bundled games, with spoken game analysis in each recap, to an MP4 without RTMP keys or a YouTube broadcast. Each move remains on screen for at least 15 seconds, with voice narration taking precedence when it is longer.
 
 ```sh
 docker build -t chesscast:local .
@@ -67,7 +67,7 @@ Before starting the encoder, schedule a new stream from YouTube Studio's **Manag
 
 The bundled portrait credits are in [assets/players/ATTRIBUTION.md](assets/players/ATTRIBUTION.md). The historical PGNs are in `games/`; clock times are not shown unless they are present in a source PGN.
 
-At startup and before each handoff, Chesscast fetches an unseen game from public collections, prioritizing Magnus Carlsen and world champions Kasparov, Karpov, Anand, Ding, Kramnik, Fischer, Capablanca, Alekhine, Tal, Botvinnik, Lasker, and Spassky, then Morphy and Anderssen. Downloaded PGNs are cached under `output/historical-games`; only the four most recently fetched game files are retained. A small `output/historical-games.seen` file stores hashes only so games are not repeated across restarts. The default archive is [`kinairi/chess-data`](https://github.com/kinairi/chess-data), licensed GPL-3.0. Set `HISTORICAL_PGN_URLS` to a comma-separated list of HTTPS PGN URLs to override the default sources. If all archive sources are unavailable or exhausted, Chesscast falls back to bundled games.
+At startup and before each handoff, Chesscast fetches an unseen game from public collections. It first checks Magnus Carlsen's three newest public Chess.com monthly archives (`magnuscarlsen`) and selects the newest unseen game, then falls back to the bundled static archive, prioritizing world champions Kasparov, Karpov, Anand, Ding, Kramnik, Fischer, Capablanca, Alekhine, Tal, Botvinnik, Lasker, and Spassky, then Morphy and Anderssen. Set `MAGNUS_CHESSCOM_USERNAME` to a different public Chess.com username if needed. Downloaded PGNs are cached under `output/historical-games`; only the four most recently fetched game files are retained. A small `output/historical-games.seen` file stores hashes only so games are not repeated across restarts. The static fallback archive is [`kinairi/chess-data`](https://github.com/kinairi/chess-data), licensed GPL-3.0. Set `HISTORICAL_PGN_URLS` to a comma-separated list of HTTPS PGN URLs to override the default sources. If all archive sources are unavailable or exhausted, Chesscast falls back to bundled games.
 
 ## YouTube Metadata And Scheduling
 

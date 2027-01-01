@@ -1,0 +1,55 @@
+import chess
+import chess.pgn
+
+from chesscast import main
+
+
+def _pgn(event: str) -> str:
+    return f"""[Event "{event}"]
+[Date "2026.01.01"]
+[White "Magnus Carlsen"]
+[Black "Opponent"]
+[Result "1-0"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 1-0
+"""
+
+
+def test_fetch_archive_game_uses_newest_magnus_live_source(monkeypatch, tmp_path):
+    cache_dir = tmp_path / "cache"
+    history_path = tmp_path / "seen"
+    requested_urls: list[str] = []
+
+    class Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            if requested_urls[-1].endswith("/archives"):
+                return {"archives": ["https://api.chess.com/games/2026/01"]}
+            return {
+                "games": [
+                    {"pgn": _pgn("Older Magnus game")},
+                    {"pgn": _pgn("Newest Magnus game")},
+                ]
+            }
+
+    def fake_get(url, **_kwargs):
+        requested_urls.append(url)
+        return Response()
+
+    monkeypatch.setattr(main, "GAME_CACHE_DIR", cache_dir)
+    monkeypatch.setattr(main, "GAME_HISTORY_PATH", history_path)
+    monkeypatch.setattr(main.requests, "get", fake_get)
+
+    path = main.fetch_archive_game(set())
+
+    assert path is not None
+    assert path.parent == cache_dir
+    assert chess.pgn.read_game(path.open(encoding="utf-8")).headers["Event"] == (
+        "Newest Magnus game"
+    )
+    assert requested_urls
+    assert requested_urls[0] == (
+        "https://api.chess.com/pub/player/magnuscarlsen/games/archives"
+    )
