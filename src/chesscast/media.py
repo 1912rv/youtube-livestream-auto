@@ -32,7 +32,6 @@ FPS = 24
 AUDIO_RATE, AUDIO_CHANNELS = 44_100, 2
 AUDIO_CHUNK_SECONDS = 0.1
 AUDIO_CHUNK_BYTES = int(AUDIO_RATE * AUDIO_CHANNELS * 2 * AUDIO_CHUNK_SECONDS)
-AUDIO_FRAME_BYTES = int(AUDIO_RATE * AUDIO_CHANNELS * 2 / FPS)
 SILENCE_CHUNK = bytes(AUDIO_CHUNK_BYTES)
 WIDTH, HEIGHT, BOARD_SIZE = (
     (VERTICAL_WIDTH, VERTICAL_HEIGHT, VERTICAL_BOARD_SIZE)
@@ -982,10 +981,12 @@ class LiveOutput:
             pcm_audio[index:index + AUDIO_CHUNK_BYTES]
             for index in range(0, len(pcm_audio), AUDIO_CHUNK_BYTES)
         ]
+        if self.audio_queue.qsize() + len(chunks) > self.audio_queue.maxsize:
+            raise RuntimeError("Spoken review exceeds the audio queue capacity")
         for chunk in chunks:
             if len(chunk) < AUDIO_CHUNK_BYTES:
                 chunk += bytes(AUDIO_CHUNK_BYTES - len(chunk))
-            self.audio_queue.put(chunk)
+            self.audio_queue.put_nowait(chunk)
         return len(pcm_audio) / (AUDIO_RATE * AUDIO_CHANNELS * 2)
 
     def enqueue_effect(self, effect: str) -> float:
@@ -1148,6 +1149,34 @@ class LiveOutput:
         if remaining and not finish_on_stop and not stop_event.is_set():
             raise BrokenPipeError("FFmpeg input write was interrupted")
 
+    def _write_audio(
+        self,
+        process: subprocess.Popen[bytes],
+        audio_stop: threading.Event,
+    ) -> None:
+        if process.stdin is None:
+            logger.error("FFmpeg voice input pipe is unavailable")
+            return
+        descriptor = process.stdin.fileno()
+        next_chunk_at = time.monotonic()
+        while not audio_stop.is_set() and not self.stop_event.is_set():
+            try:
+                chunk = self.audio_queue.get_nowait()
+            except queue.Empty:
+                chunk = SILENCE_CHUNK
+            try:
+                self._write_fd(
+                    descriptor, chunk, timeout=5,
+                    stop_event=audio_stop,
+                    finish_on_stop=True,
+                )
+            except (BrokenPipeError, OSError, TimeoutError) as error:
+                if not audio_stop.is_set() and not self.stop_event.is_set():
+                    logger.warning("FFmpeg voice input stopped: %s", error)
+                return
+            next_chunk_at += AUDIO_CHUNK_SECONDS
+            audio_stop.wait(max(0.0, next_chunk_at - time.monotonic()))
+
     def _open_video_fifo(self, process: subprocess.Popen[bytes]) -> int:
         deadline = time.monotonic() + 10
         while not self.stop_event.is_set():
@@ -1194,6 +1223,8 @@ class LiveOutput:
         interval = 1 / FPS
         while not self.stop_event.is_set():
             process: subprocess.Popen[bytes] | None = None
+            audio_stop = threading.Event()
+            audio_writer: threading.Thread | None = None
             try:
                 process = subprocess.Popen(
                     self._command(),
@@ -1220,7 +1251,6 @@ class LiveOutput:
                 video_descriptor = self._open_video_fifo(process)
                 next_frame = time.monotonic()
                 healthy_since = next_frame
-                pending_audio = bytearray()
                 try:
                     while not self.stop_event.is_set():
                         if process.poll() is not None:
@@ -1241,20 +1271,13 @@ class LiveOutput:
                             stop_event=self.stop_event,
                             finish_on_stop=True,
                         )
-                        if process.stdin is None:
-                            raise BrokenPipeError("FFmpeg audio input pipe is unavailable")
-                        while len(pending_audio) < AUDIO_FRAME_BYTES:
-                            try:
-                                pending_audio.extend(self.audio_queue.get_nowait())
-                            except queue.Empty:
-                                pending_audio.extend(SILENCE_CHUNK)
-                        audio_frame = bytes(pending_audio[:AUDIO_FRAME_BYTES])
-                        del pending_audio[:AUDIO_FRAME_BYTES]
-                        self._write_fd(
-                            process.stdin.fileno(), audio_frame, timeout=10,
-                            stop_event=self.stop_event,
-                            finish_on_stop=True,
-                        )
+                        if audio_writer is None:
+                            audio_writer = threading.Thread(
+                                target=self._write_audio,
+                                args=(process, audio_stop),
+                                daemon=True,
+                            )
+                            audio_writer.start()
                         next_frame += interval
                         self.stop_event.wait(max(0, next_frame - time.monotonic()))
                         if time.monotonic() - healthy_since >= 60:
@@ -1266,6 +1289,9 @@ class LiveOutput:
                 if not self.stop_event.is_set():
                     logger.warning("FFmpeg output will restart: %s", error)
             finally:
+                audio_stop.set()
+                if audio_writer is not None:
+                    audio_writer.join(timeout=2)
                 if process is not None:
                     self._stop_process(process, graceful=self.stop_event.is_set())
                 self.process = None
