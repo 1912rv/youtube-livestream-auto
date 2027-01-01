@@ -8,11 +8,11 @@ import os
 import queue
 import re
 import select
+import struct
 import subprocess
 import tempfile
 import threading
 import time
-import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -66,30 +66,6 @@ MOVE_BADGES = {
     "MISS": "MS",
     "BLUNDER": "BL",
 }
-
-
-def create_move_effect(kind: str) -> bytes:
-    if kind == "checkmate":
-        frequencies = (220.0, 329.63, 440.0)
-        duration = 1.4
-    elif kind == "check":
-        frequencies = (220.0, 277.18)
-        duration = 0.75
-    else:
-        frequencies = (330.0,)
-        duration = 0.18
-    samples = []
-    sample_count = int(AUDIO_RATE * duration)
-    for index in range(sample_count):
-        time_seconds = index / AUDIO_RATE
-        tone = sum(
-            math.sin(2 * math.pi * frequency * time_seconds)
-            for frequency in frequencies
-        ) / len(frequencies)
-        envelope = max(0.0, 1.0 - time_seconds / duration)
-        amplitude = int(12000 * tone * envelope)
-        samples.extend((amplitude, amplitude))
-    return struct.pack(f"<{len(samples)}h", *samples)
 
 
 @dataclass(frozen=True)
@@ -986,6 +962,36 @@ class LiveOutput:
                 chunk += bytes(AUDIO_CHUNK_BYTES - len(chunk))
             self.audio_queue.put_nowait(chunk)
         return len(pcm_audio) / (AUDIO_RATE * AUDIO_CHANNELS * 2)
+
+    def enqueue_effect(self, effect: str) -> float:
+        if effect not in {"move", "check", "checkmate"}:
+            return 0.0
+        durations = {
+            "move": (0.08, ((180.0, 0.45),)),
+            "check": (0.22, ((520.0, 0.55), (780.0, 0.45))),
+            "checkmate": (0.48, ((330.0, 0.7), (494.0, 0.7), (659.0, 0.65))),
+        }
+        duration, tones = durations[effect]
+        samples = int(AUDIO_RATE * duration)
+        pcm = bytearray()
+        for index in range(samples):
+            time_seconds = index / AUDIO_RATE
+            sample = 0.0
+            for frequency, amplitude in tones:
+                sample += amplitude * math.sin(2 * math.pi * frequency * time_seconds)
+            sample *= max(0.0, 1.0 - time_seconds / duration)
+            if effect == "move":
+                sample *= 0.45 + 0.55 * math.sin(2 * math.pi * 18 * time_seconds)
+            pcm.extend(struct.pack("<hh", int(sample * 6000), int(sample * 6000)))
+        chunks = [
+            pcm[index:index + AUDIO_CHUNK_BYTES]
+            for index in range(0, len(pcm), AUDIO_CHUNK_BYTES)
+        ]
+        for chunk in chunks:
+            if len(chunk) < AUDIO_CHUNK_BYTES:
+                chunk += bytes(AUDIO_CHUNK_BYTES - len(chunk))
+            self.audio_queue.put_nowait(chunk)
+        return duration
 
     def stop(self) -> None:
         self.stop_event.set()

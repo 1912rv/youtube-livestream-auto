@@ -24,13 +24,7 @@ import requests
 from PIL import Image, ImageStat
 
 from chesscast.config import Settings
-from chesscast.media import (
-    AUDIO_CHUNK_SECONDS,
-    GameRecap,
-    LiveOutput,
-    create_move_effect,
-    create_thumbnail,
-)
+from chesscast.media import AUDIO_CHUNK_SECONDS, GameRecap, LiveOutput, create_thumbnail
 from chesscast.metadata import make_metadata
 from chesscast.move_quality import analyze_game
 from chesscast.spoken_analysis import (
@@ -661,13 +655,13 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
                 san = board.san(move)
                 played_san.append(san)
                 board.push(move)
-                effect_kind = (
-                    "checkmate" if board.is_checkmate()
-                    else "check" if board.is_check()
-                    else "move"
-                )
                 for output in outputs:
-                    output.enqueue_voice(create_move_effect(effect_kind))
+                    if board.is_checkmate():
+                        output.enqueue_effect("checkmate")
+                    elif board.is_check():
+                        output.enqueue_effect("check")
+                    else:
+                        output.enqueue_effect("move")
                 quality = (current_annotations[index]
                            if index < len(current_annotations) else None)
                 evaluation = (current_evaluations[index]
