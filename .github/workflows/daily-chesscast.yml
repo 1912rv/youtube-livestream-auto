@@ -35,7 +35,7 @@ jobs:
       YOUTUBE_VERTICAL_RTMP_URL: ${{ secrets.YOUTUBE_VERTICAL_RTMP_URL }}
       YOUTUBE_STREAM_URL: rtmp://a.rtmp.youtube.com/live2
       YOUTUBE_VERTICAL_STREAM_URL: rtmp://a.rtmp.youtube.com/live2
-      HISTORICAL_MOVE_DELAY: "15"
+      HISTORICAL_MOVE_DELAY: "10"
       STOCKFISH_DEPTH: "22"
       MAX_GAMES: ${{ inputs.max_games || '100' }}
       MAX_STREAM_SECONDS: "19800"
@@ -66,6 +66,10 @@ jobs:
             echo "Set YOUTUBE_RTMP_URL and YOUTUBE_VERTICAL_RTMP_URL in repository Actions secrets."
             exit 1
           fi
+          if [[ "$YOUTUBE_RTMP_URL" == "$YOUTUBE_VERTICAL_RTMP_URL" ]]; then
+            echo "YOUTUBE_RTMP_URL and YOUTUBE_VERTICAL_RTMP_URL must use separate stream keys."
+            exit 1
+          fi
 
       - name: Build streamer
         run: docker build -t chesscast:local .
@@ -75,7 +79,7 @@ jobs:
         run: |
           mkdir -p output
           docker run --rm --init --name chesscast-preview \
-            --env HISTORICAL_MOVE_DELAY=15 \
+            --env HISTORICAL_MOVE_DELAY=10 \
             --env INTER_GAME_TRANSITION_SECONDS=2 \
             --env ENABLE_SPOKEN_ANALYSIS=false \
             --env HISTORICAL_GAME_CACHE=/output/historical-games \

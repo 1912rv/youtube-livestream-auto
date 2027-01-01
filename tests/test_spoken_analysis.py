@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import queue
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -177,6 +179,24 @@ class SpokenAnalysisTests(unittest.TestCase):
         self.assertIn("sidechaincompress", audio_filter)
         self.assertIn("highpass=f=100,lowpass=f=9000", audio_filter)
         self.assertIn("amix=inputs=2", audio_filter)
+
+    def test_voice_enqueue_applies_backpressure_instead_of_failing(self) -> None:
+        output = LiveOutput(
+            "rtmp://localhost/live/key", "Test", "music.wav", 0.22,
+            layout="landscape",
+        )
+        self.addCleanup(output.stop)
+        output.audio_queue = queue.Queue(maxsize=1)
+        pcm = bytes(AUDIO_CHUNK_BYTES * 2)
+
+        writer = threading.Thread(target=output.enqueue_voice, args=(pcm,))
+        writer.start()
+        writer.join(timeout=0.05)
+
+        self.assertTrue(writer.is_alive())
+        output.audio_queue.get_nowait()
+        writer.join(timeout=1)
+        self.assertFalse(writer.is_alive())
 
     def test_live_output_can_record_a_local_mp4_without_rtmp(self) -> None:
         output_path = Path("/tmp/chesscast-test-preview.mp4")

@@ -553,7 +553,7 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
                  max_games: int = 0, max_runtime_seconds: float = 0,
                  record_preview: Path | None = None,
                  bundled_only: bool = False) -> None:
-    move_delay = max(15.0, float(os.getenv("HISTORICAL_MOVE_DELAY", "15")))
+    move_delay = max(10.0, float(os.getenv("HISTORICAL_MOVE_DELAY", "10")))
     executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="game-prefetch")
     current_index = paths.index(first.path) if first.path in paths else -1
     current = first
