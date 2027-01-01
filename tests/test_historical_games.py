@@ -69,6 +69,43 @@ def test_game_files_require_results_and_prefer_decisive_games(monkeypatch, tmp_p
     assert [path.name for path in paths] == ["decisive.pgn", "draw.pgn"]
 
 
+def test_fetch_live_game_uses_lichess_current_game(monkeypatch):
+    pgn = _pgn("Live from Lichess")
+
+    class Response:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        @property
+        def text(self) -> str:
+            return pgn
+
+    monkeypatch.setattr(main.requests, "get", lambda *_args, **_kwargs: Response())
+
+    game = main.fetch_live_game("test-user", "lichess")
+
+    assert game is not None
+    assert game.headers["Event"] == "Live from Lichess"
+
+
+def test_fetch_live_game_rejects_a_completed_result(monkeypatch):
+    class Response:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        @property
+        def text(self) -> str:
+            return _pgn("Completed")
+
+    monkeypatch.setattr(main.requests, "get", lambda *_args, **_kwargs: Response())
+
+    assert main.fetch_live_game("test-user", "lichess") is None
+
+
 def test_game_time_text_prefers_move_clock_and_falls_back_to_time_control():
     game = chess.pgn.read_game(
         StringIO(

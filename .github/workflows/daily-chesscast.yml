@@ -13,6 +13,20 @@ on:
         options:
           - preview
           - live
+          - live-game
+      live_username:
+        description: Chess.com or Lichess username to follow
+        required: false
+        type: string
+      live_source:
+        description: Live-game provider
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - lichess
+          - chesscom
       max_games:
         description: Number of complete Magnus games to process
         required: true
@@ -59,7 +73,7 @@ jobs:
           echo "Requested game count: $MAX_GAMES"
 
       - name: Validate stream secrets
-        if: github.event_name == 'schedule' || github.event.inputs.mode == 'live'
+        if: github.event_name == 'schedule' || github.event.inputs.mode == 'live' || github.event.inputs.mode == 'live-game'
         shell: bash
         run: |
           if [[ -z "$YOUTUBE_RTMP_URL" || -z "$YOUTUBE_VERTICAL_RTMP_URL" ]]; then
@@ -118,4 +132,26 @@ jobs:
             --env HISTORICAL_GAME_HISTORY=/output/historical-games.seen \
             -v "$PWD/output:/output" \
             chesscast:local python -m chesscast.main --max-games "$MAX_GAMES" \
+              --max-runtime-seconds "$MAX_STREAM_SECONDS"
+
+      - name: Stream live player game
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'live-game'
+        run: |
+          if [[ -z "${{ inputs.live_username }}" ]]; then
+            echo "live_username is required."
+            exit 1
+          fi
+          mkdir -p output
+          docker run --rm --init --name chesscast-live-game --stop-timeout 60 \
+            --env YOUTUBE_RTMP_URL \
+            --env YOUTUBE_VERTICAL_RTMP_URL \
+            --env YOUTUBE_STREAM_URL \
+            --env YOUTUBE_VERTICAL_STREAM_URL \
+            --env LIVE_USERNAME="${{ inputs.live_username }}" \
+            --env LIVE_SOURCE="${{ inputs.live_source }}" \
+            --env MAX_STREAM_SECONDS \
+            -v "$PWD/output:/output" \
+            chesscast:local python -m chesscast.main --live \
+              --live-username "${{ inputs.live_username }}" \
+              --live-source "${{ inputs.live_source }}" \
               --max-runtime-seconds "$MAX_STREAM_SECONDS"

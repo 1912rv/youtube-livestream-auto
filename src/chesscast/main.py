@@ -463,6 +463,8 @@ def fetch_archive_game(seen: set[str]) -> Path | None:
         if remaining <= 0:
             logger.warning("Historical PGN loading exceeded its configured timeout")
             return None
+
+
         if not url.startswith("https://"):
             logger.warning("Ignoring non-HTTPS historical PGN source")
             continue
@@ -498,6 +500,137 @@ def fetch_archive_game(seen: set[str]) -> Path | None:
     if draw_fallback is not None:
         logger.info("Fetched an archived draw game because no decisive game was available")
         return draw_fallback
+    return None
+
+
+def fetch_live_game(username: str, source: str = "both") -> chess.pgn.Game | None:
+    username = username.strip()
+    if not username:
+        return None
+
+    def lichess() -> chess.pgn.Game | None:
+        try:
+            response = requests.get(
+                f"https://lichess.org/api/user/{quote(username, safe='')}/current-game",
+                headers={
+                    "Accept": "application/x-chess-pgn",
+                    "User-Agent": "Chesscast/1.0",
+                },
+                params={"clocks": "true", "evals": "true", "opening": "true"},
+                timeout=(5, 15),
+            )
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            game = chess.pgn.read_game(StringIO(response.text))
+            if (
+                game is None
+                or game.errors
+                or game.headers.get("Result") not in {"", "*"}
+            ):
+                return None
+            return game
+        except (OSError, requests.RequestException, ValueError):
+            return None
+
+    def chesscom() -> chess.pgn.Game | None:
+        try:
+            response = requests.get(
+                f"https://api.chess.com/pub/player/{quote(username, safe='')}/games",
+                headers={"Accept": "application/json", "User-Agent": "Chesscast/1.0"},
+                timeout=(5, 15),
+            )
+            response.raise_for_status()
+            games = response.json().get("games", [])
+            for game_data in reversed(games):
+                pgn_text = game_data.get("pgn")
+                if not pgn_text:
+                    continue
+                game = chess.pgn.read_game(StringIO(pgn_text))
+                if (
+                    game is not None
+                    and not game.errors
+                    and game.headers.get("Result") not in {"", "*"}
+                ):
+                    return game
+        except (OSError, requests.RequestException, ValueError):
+            pass
+        return None
+
+    sources = ("lichess", "chesscom") if source == "both" else (source,)
+    for provider in sources:
+        game = lichess() if provider == "lichess" else chesscom()
+        if game is not None:
+            logger.info("Fetched live game for %s from %s", username, provider)
+            return game
+    return None
+
+
+def fetch_latest_completed_game(
+    username: str, source: str = "both"
+) -> chess.pgn.Game | None:
+    username = username.strip()
+    if not username:
+        return None
+
+    def lichess() -> chess.pgn.Game | None:
+        try:
+            response = requests.get(
+                f"https://lichess.org/api/games/user/{quote(username, safe='')}",
+                headers={
+                    "Accept": "application/x-chess-pgn",
+                    "User-Agent": "Chesscast/1.0",
+                },
+                params={
+                    "max": "1",
+                    "ongoing": "false",
+                    "clocks": "true",
+                    "evals": "true",
+                    "opening": "true",
+                },
+                timeout=(5, 15),
+            )
+            response.raise_for_status()
+            game = chess.pgn.read_game(StringIO(response.text))
+            if game is not None and not game.errors and game_has_result(game):
+                return game
+        except (OSError, requests.RequestException, ValueError):
+            pass
+        return None
+
+    def chesscom() -> chess.pgn.Game | None:
+        try:
+            archives_response = requests.get(
+                f"https://api.chess.com/pub/player/{quote(username, safe='')}/games/archives",
+                headers={"Accept": "application/json", "User-Agent": "Chesscast/1.0"},
+                timeout=(5, 15),
+            )
+            archives_response.raise_for_status()
+            archives = archives_response.json().get("archives", [])
+            for archive_url in reversed(archives[-2:]):
+                response = requests.get(
+                    archive_url,
+                    headers={"Accept": "application/json", "User-Agent": "Chesscast/1.0"},
+                    timeout=(5, 15),
+                )
+                response.raise_for_status()
+                for game_data in reversed(response.json().get("games", [])):
+                    pgn_text = game_data.get("pgn")
+                    if not pgn_text:
+                        continue
+                    game = chess.pgn.read_game(StringIO(pgn_text))
+                    if game is not None and not game.errors and game_has_result(game):
+                        return game
+        except (OSError, requests.RequestException, ValueError):
+            pass
+        return None
+
+    sources = ("lichess", "chesscom") if source == "both" else (source,)
+    for provider in sources:
+        game = lichess() if provider == "lichess" else chesscom()
+        if game is not None:
+            logger.info("Fetched latest completed game for %s from %s", username, provider)
+            return game
     return None
 
 
@@ -929,6 +1062,117 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
         executor.shutdown(wait=True, cancel_futures=True)
 
 
+def run_live_game(
+    settings: Settings,
+    username: str,
+    source: str,
+    max_runtime_seconds: float = 0,
+) -> None:
+    game = fetch_live_game(username, source)
+    live_game = game is not None
+    if game is None:
+        game = fetch_latest_completed_game(username, source)
+    if game is None:
+        raise RuntimeError(f"No live or completed game found for {username}")
+    path = _cache_game(game)
+    if path is None:
+        raise RuntimeError("Unable to cache the live game")
+    current = prepare_game(path, analyze=False)
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-analysis")
+    analysis_future = executor.submit(analyze_game, current.game)
+    annotations: list[str | None] = []
+    evaluations: list[tuple[int | None, int | None] | None] = []
+    outputs = [
+        LiveOutput(settings.youtube_rtmp_url, current.title,
+                   settings.music_file, settings.music_volume,
+                   current.subtitle, layout="landscape", opening=current.opening)
+    ]
+    if settings.youtube_vertical_rtmp_url:
+        outputs.append(
+            LiveOutput(settings.youtube_vertical_rtmp_url, current.title,
+                       settings.music_file, settings.music_volume,
+                       current.subtitle, layout="vertical", opening=current.opening)
+        )
+    for output in outputs:
+        output.update(
+            current.game.board(), current.white, current.black, None,
+            current.title, current.subtitle, opening=current.opening,
+            white_country_code=current.white_country_code,
+            black_country_code=current.black_country_code,
+        )
+        output.start()
+        output.set_status(
+            f"LIVE GAME | {username}" if live_game else f"LATEST GAME | {username}"
+        )
+    if not live_game:
+        moves = list(game.mainline_moves())
+        last_move = moves[-1] if moves else None
+        for output in outputs:
+            output.update(
+                game.board(), current.white, current.black,
+                last_move,
+                current.title, current.subtitle,
+                opening=current.opening,
+                white_country_code=current.white_country_code,
+                black_country_code=current.black_country_code,
+            )
+            output.set_status("LATEST COMPLETED GAME")
+    started = time.monotonic()
+    move_count = len(list(current.game.mainline_moves()))
+    try:
+        while not (max_runtime_seconds and time.monotonic() - started >= max_runtime_seconds):
+            time.sleep(max(1.0, float(os.getenv("LIVE_POLL_SECONDS", "2"))))
+            updated = fetch_live_game(username, source)
+            if updated is None:
+                continue
+            updated_count = len(list(updated.mainline_moves()))
+            if updated_count <= move_count:
+                continue
+            current = replace(
+                current,
+                game=updated,
+                signature=game_signature(updated),
+                subtitle=" | ".join(
+                    value for value in (
+                        updated.headers.get("Site", "").split(",", 1)[0],
+                        updated.headers.get("Date", "").split(".", 1)[0],
+                    ) if value
+                ),
+            )
+            board = updated.board()
+            for move in updated.mainline_moves():
+                board.push(move)
+            last_move = list(updated.mainline_moves())[-1]
+            analysis_future = executor.submit(analyze_game, updated)
+            try:
+                annotations, evaluations = analysis_future.result(timeout=0)
+            except TimeoutError:
+                pass
+            index = updated_count - 1
+            quality = annotations[index] if index < len(annotations) else None
+            evaluation = evaluations[index] if index < len(evaluations) else None
+            for output in outputs:
+                output.update(
+                    board, current.white, current.black,
+                    last_move,
+                    current.title, current.subtitle,
+                    quality,
+                    evaluation,
+                    opening=current.opening,
+                    white_country_code=current.white_country_code,
+                    black_country_code=current.black_country_code,
+                )
+            move_count = updated_count
+            if updated.headers.get("Result") not in {"*", ""}:
+                for output in outputs:
+                    output.set_status("GAME COMPLETE")
+                break
+    finally:
+        for output in outputs:
+            output.stop()
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
 def _handle_termination(signum: int, _frame: object) -> None:
     raise KeyboardInterrupt(f"received termination signal {signum}")
 
@@ -951,6 +1195,13 @@ def main() -> None:
         type=Path,
         help="Record a local landscape MP4 without requiring YouTube RTMP keys",
     )
+    parser.add_argument("--live-username", default=os.getenv("LIVE_USERNAME", "").strip(),
+                        help="Fetch a live game for this Chess.com or Lichess username")
+    parser.add_argument("--live-source", choices=("lichess", "chesscom", "both"),
+                        default=os.getenv("LIVE_SOURCE", "both"),
+                        help="Live-game provider")
+    parser.add_argument("--live", action="store_true",
+                        help="Follow a live game instead of the historical playlist")
     args = parser.parse_args()
     if args.max_games < 0 or args.max_runtime_seconds < 0:
         parser.error("game and runtime limits must be zero or greater")
@@ -963,6 +1214,14 @@ def main() -> None:
             validate_rtmp_destination(settings.youtube_rtmp_url)
             if settings.youtube_vertical_rtmp_url:
                 validate_rtmp_destination(settings.youtube_vertical_rtmp_url)
+        if args.live:
+            if not args.live_username:
+                parser.error("--live-username is required with --live")
+            run_live_game(
+                settings, args.live_username, args.live_source,
+                max_runtime_seconds=args.max_runtime_seconds,
+            )
+            return
         paths = game_files()
         if not paths:
             raise ValueError(f"No historical PGN files found in {GAME_DIR}")
