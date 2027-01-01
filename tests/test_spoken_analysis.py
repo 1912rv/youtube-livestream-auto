@@ -68,6 +68,7 @@ class SpokenAnalysisTests(unittest.TestCase):
         review = build_local_game_review(sample_game(), annotations, evaluations)
         self.assertIn("Philidor Defense", review)
         self.assertIn("1. e4 e5 2. Nf3 d6 3. d4 Bg4", review)
+        self.assertIn("establishes the pieces and the center", review)
         self.assertIn("13. Rxd7 (brilliant)", review)
         self.assertIn("roughly level to about 2.5 pawns for White", review)
         self.assertIn("queen checks on b8 and is taken", review)
@@ -94,6 +95,29 @@ class SpokenAnalysisTests(unittest.TestCase):
         self.assertIn("putting pressure on the pawn on e5", lines[2])
         self.assertIn("Stockfish suggests a possible blunder", lines[1])
         self.assertIn("that's checkmate", lines[-1])
+
+    def test_move_commentary_adds_context_for_checks_and_captures(self) -> None:
+        capture_game = chess.pgn.Game()
+        capture_node = capture_game
+        for uci in ("e2e4", "e7e5", "d2d4", "e5d4"):
+            capture_node = capture_node.add_main_variation(
+                chess.Move.from_uci(uci)
+            )
+        capture_lines = build_move_commentary_lines(
+            capture_game, [None] * 4
+        )
+
+        check_game = chess.pgn.Game()
+        check_node = check_game
+        for uci in ("e2e4", "e7e5", "d1h5", "b8c6", "f1c4", "g8f6",
+                    "h5f7"):
+            check_node = check_node.add_main_variation(
+                chess.Move.from_uci(uci)
+            )
+        check_lines = build_move_commentary_lines(check_game, [None] * 7)
+
+        self.assertIn("material balance", capture_lines[3].lower())
+        self.assertIn("check", check_lines[6].lower())
 
     def test_game_introduction_uses_only_recorded_game_details(self) -> None:
         introduction = build_game_introduction(sample_game())

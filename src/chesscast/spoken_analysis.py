@@ -239,7 +239,10 @@ def build_local_game_review(
         )
     return (
         f"{location}{white_player} faces {black_player}. "
-        f"{opening_sentence}{book_sentence}{notable_sentence}"
+        f"{opening_sentence}{book_sentence}"
+        "The opening move sequence establishes the pieces and the center before "
+        "the plan develops in the middlegame. "
+        f"{notable_sentence}"
         f"{evaluation_sentence}{sequence_sentence}{finish_sentence}"
         f"Overall, Stockfish flagged {estimate_summary}. Its labels are estimates, "
         "not human annotations."
@@ -451,6 +454,7 @@ def _wav_to_pcm(wav_path: Path) -> bytes:
     return subprocess.run(
         [
             "ffmpeg", "-v", "error", "-i", "pipe:0",
+            "-af", "loudnorm=I=-16:LRA=7:TP=-1.5",
             "-f", "s16le", "-acodec", "pcm_s16le", "-ar", str(AUDIO_RATE),
             "-ac", str(AUDIO_CHANNELS), "pipe:1",
         ],
@@ -646,6 +650,10 @@ def build_move_commentary_lines(
                 f". Stockfish suggests {notable_labels[label]}, but that is only "
                 "an engine estimate"
             )
+        elif board.is_check():
+            line += ". The check forces a concrete response"
+        elif is_capture:
+            line += ". This changes the material balance"
         commentary.append(line + ".")
     return commentary
 
