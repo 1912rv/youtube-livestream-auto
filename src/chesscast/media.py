@@ -967,9 +967,9 @@ class LiveOutput:
         if effect not in {"move", "check", "checkmate"}:
             return 0.0
         durations = {
-            "move": (0.08, ((180.0, 0.45),)),
-            "check": (0.22, ((520.0, 0.55), (780.0, 0.45))),
-            "checkmate": (0.48, ((330.0, 0.7), (494.0, 0.7), (659.0, 0.65))),
+            "move": (0.12, ((170.0, 0.5), (340.0, 0.22))),
+            "check": (0.28, ((520.0, 0.6), (780.0, 0.5))),
+            "checkmate": (0.62, ((330.0, 0.72), (494.0, 0.72), (659.0, 0.68))),
         }
         duration, tones = durations[effect]
         samples = int(AUDIO_RATE * duration)
@@ -979,10 +979,15 @@ class LiveOutput:
             sample = 0.0
             for frequency, amplitude in tones:
                 sample += amplitude * math.sin(2 * math.pi * frequency * time_seconds)
+            transient = math.exp(-time_seconds * (34 if effect == "move" else 12))
             sample *= max(0.0, 1.0 - time_seconds / duration)
             if effect == "move":
-                sample *= 0.45 + 0.55 * math.sin(2 * math.pi * 18 * time_seconds)
-            pcm.extend(struct.pack("<hh", int(sample * 6000), int(sample * 6000)))
+                sample = sample * 0.7 + transient * 0.3 * math.sin(
+                    2 * math.pi * 86 * time_seconds
+                )
+            left = int(max(-32767, min(32767, sample * 9000)))
+            right = int(max(-32767, min(32767, sample * 8600)))
+            pcm.extend(struct.pack("<hh", left, right))
         chunks = [
             pcm[index:index + AUDIO_CHUNK_BYTES]
             for index in range(0, len(pcm), AUDIO_CHUNK_BYTES)
