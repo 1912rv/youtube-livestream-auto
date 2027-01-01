@@ -37,7 +37,7 @@ jobs:
       YOUTUBE_VERTICAL_STREAM_URL: rtmp://a.rtmp.youtube.com/live2
       HISTORICAL_MOVE_DELAY: "15"
       STOCKFISH_DEPTH: "22"
-      MAX_GAMES: ${{ github.event.inputs.max_games || '100' }}
+      MAX_GAMES: ${{ inputs.max_games || '100' }}
       MAX_STREAM_SECONDS: "19800"
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +48,15 @@ jobs:
           key: chesscast-history-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
             chesscast-history-${{ github.ref_name }}-
+
+      - name: Validate requested game count
+        shell: bash
+        run: |
+          if [[ ! "$MAX_GAMES" =~ ^[1-9][0-9]*$ ]] || (( MAX_GAMES > 100)); then
+            echo "MAX_GAMES must be a whole number from 1 to 100; got: $MAX_GAMES"
+            exit 1
+          fi
+          echo "Requested game count: $MAX_GAMES"
 
       - name: Validate stream secrets
         if: github.event_name == 'schedule' || github.event.inputs.mode == 'live'
