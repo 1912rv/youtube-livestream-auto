@@ -597,6 +597,12 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
     try:
         for output in outputs:
             output.start()
+        for output in outputs:
+            output.play_game_intro(
+                current.white,
+                current.black,
+                current.title,
+            )
         if max_games > 1:
             for output in outputs:
                 output.set_status("MAGNUS CARLSEN | LATEST VERIFIED GAMES")

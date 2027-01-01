@@ -812,6 +812,8 @@ class LiveOutput:
         self.recap: GameRecap | None = None
         self.animation_move: chess.Move | None = None
         self.animation_started = 0.0
+        self.game_intro_started = 0.0
+        self.game_intro_duration = 4.0
         self.health_lock = threading.Lock()
         self.last_progress = 0.0
         self.audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=1200)
@@ -827,6 +829,7 @@ class LiveOutput:
         if self.writer and self.writer.is_alive():
             return
         self.stop_event.clear()
+        self.game_intro_started = time.monotonic()
         self.writer = threading.Thread(target=self._run_encoder, daemon=True)
         self.writer.start()
         destination = "recording" if self.recording_path else "stream"
@@ -929,6 +932,18 @@ class LiveOutput:
                 self.white_country_code, self.black_country_code,
             ).tobytes()
 
+    def play_game_intro(
+        self,
+        white: str,
+        black: str,
+        title: str,
+    ) -> None:
+        with self.frame_lock:
+            self.white = white
+            self.black = black
+            self.title = title
+            self.game_intro_started = time.monotonic()
+
     def show_recap(
         self,
         recap: GameRecap,
@@ -1008,6 +1023,35 @@ class LiveOutput:
         self.temp_dir.cleanup()
 
     def _animated_frame(self, frame: bytes) -> bytes:
+        intro_elapsed = time.monotonic() - self.game_intro_started
+        if intro_elapsed < self.game_intro_duration:
+            image = Image.frombytes("RGB", (self.width, self.height), frame)
+            draw = ImageDraw.Draw(image, "RGBA")
+            progress = min(1.0, intro_elapsed / self.game_intro_duration)
+            ease = 1.0 - (1.0 - progress) ** 3
+            title_font = ImageFont.truetype(
+                f"{FONT_DIR}/DejaVuSans-Bold.ttf", 52 if self.layout == "landscape" else 42
+            )
+            subtitle_font = ImageFont.truetype(
+                f"{FONT_DIR}/DejaVuSans.ttf", 22 if self.layout == "landscape" else 18
+            )
+            center_x = self.width // 2
+            title_y = int(self.height * 0.43 - (1.0 - ease) * 80)
+            subtitle_y = int(self.height * 0.53 + (1.0 - ease) * 50)
+            alpha = int(255 * min(1.0, progress * 3))
+            draw.rounded_rectangle(
+                (center_x - 360, title_y - 36, center_x + 360, title_y + 38),
+                radius=18,
+                fill=(17, 26, 29, min(230, alpha)),
+                outline=(212, 243, 91, alpha),
+                width=3,
+            )
+            draw.text((center_x, title_y), "GAME START", font=title_font,
+                      fill=(245, 243, 237, alpha), anchor="mm")
+            draw.text((center_x, subtitle_y), f"{self.white}  VS  {self.black}",
+                      font=subtitle_font, fill=(212, 243, 91, alpha), anchor="mm")
+            return image.tobytes()
+
         if self.animation_move is None:
             return frame
         elapsed = time.monotonic() - self.animation_started
