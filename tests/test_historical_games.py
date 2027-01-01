@@ -1,5 +1,6 @@
 import chess
 import chess.pgn
+from io import StringIO
 
 from chesscast import main
 
@@ -66,3 +67,19 @@ def test_game_files_require_results_and_prefer_decisive_games(monkeypatch, tmp_p
     paths = main.game_files()
 
     assert [path.name for path in paths] == ["decisive.pgn", "draw.pgn"]
+
+
+def test_game_time_text_prefers_move_clock_and_falls_back_to_time_control():
+    game = chess.pgn.read_game(
+        StringIO(
+            """[Event "Timed"]
+[TimeControl "10+5"]
+[Result "*"]
+
+1. e4 {[%clk 0:09:58]} e5 2. Nf3 *
+"""
+        )
+    )
+
+    assert main.game_time_text(game, 0) == "CLOCK 0:09:58"
+    assert main.game_time_text(game, 1) == "TIME 10+5"

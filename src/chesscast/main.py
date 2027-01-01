@@ -23,7 +23,7 @@ import chess.pgn
 import requests
 from PIL import Image, ImageStat
 
-from chesscast.config import Settings
+from chesscast.config import Settings, validate_rtmp_destination
 from chesscast.media import AUDIO_CHUNK_SECONDS, GameRecap, LiveOutput, create_thumbnail
 from chesscast.metadata import make_metadata
 from chesscast.move_quality import analyze_game
@@ -330,6 +330,19 @@ def game_has_result(game: chess.pgn.Game) -> bool:
 
 def game_is_draw(game: chess.pgn.Game) -> bool:
     return game.headers.get("Result") == "1/2-1/2"
+
+
+def game_time_text(game: chess.pgn.Game, move_index: int | None = None) -> str | None:
+    if move_index is not None:
+        nodes = list(game.mainline())
+        if move_index + 1 < len(nodes):
+            match = re.search(r"%clk\s+(\S+)", nodes[move_index + 1].comment)
+            if match:
+                return f"CLOCK {match.group(1)}"
+    time_control = game.headers.get("TimeControl", "").strip()
+    if time_control and time_control not in {"-", "?"}:
+        return f"TIME {time_control}"
+    return None
 
 
 def _cache_game(game: chess.pgn.Game) -> Path | None:
@@ -713,7 +726,8 @@ def run_playlist(settings: Settings, paths: list[Path], first: PreparedGame,
                                   current.title, current.subtitle, quality,
                                   evaluation, current.opening,
                                   current.white_country_code,
-                                  current.black_country_code)
+                                  current.black_country_code,
+                                  game_time_text(current.game, index))
                 logger.info("Historical replay: %s%s", san,
                             f" [{quality}]" if quality else "")
                 if not announced:
@@ -945,6 +959,10 @@ def main() -> None:
 
     try:
         settings = Settings.from_env(require_stream_url=not bool(args.record_preview))
+        if not args.record_preview:
+            validate_rtmp_destination(settings.youtube_rtmp_url)
+            if settings.youtube_vertical_rtmp_url:
+                validate_rtmp_destination(settings.youtube_vertical_rtmp_url)
         paths = game_files()
         if not paths:
             raise ValueError(f"No historical PGN files found in {GAME_DIR}")

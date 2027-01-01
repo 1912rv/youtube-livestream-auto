@@ -449,6 +449,7 @@ def _landscape_scene(
     status: str | None = None,
     white_country_code: str | None = None,
     black_country_code: str | None = None,
+    clock_text: str | None = None,
 ) -> Image.Image:
     try:
         image = Image.open(BACKGROUND).convert("RGB")
@@ -544,6 +545,7 @@ def _landscape_scene(
               font=detail_font, fill="#aab7ba", anchor="mt")
 
     turn = "WHITE TO MOVE" if board.turn == chess.WHITE else "BLACK TO MOVE"
+    clock_label = f"  |  {clock_text}" if clock_text else ""
     if next_info:
         next_font_size = 13
         next_font = ImageFont.truetype(f"{FONT_DIR}/DejaVuSans.ttf", next_font_size)
@@ -559,7 +561,7 @@ def _landscape_scene(
         draw.text((640, 617), f"NEXT: {next_title.upper()[:28]}", font=next_font,
                   fill="#d4f35b", anchor="mt")
         draw.text((640, 636), matchup, font=next_font, fill="#f5f3ed", anchor="mt")
-        prefix = f"MOVE {board.fullmove_number}  |  {turn}  |  "
+        prefix = f"MOVE {board.fullmove_number}  |  {turn}{clock_label}  |  "
         label = _move_quality_label(quality)
         full_line = prefix + label
         line_left = (LANDSCAPE_WIDTH - draw.textlength(full_line, font=small)) / 2
@@ -567,7 +569,7 @@ def _landscape_scene(
         draw.text((line_left + draw.textlength(prefix, font=small), 661), label,
                   font=small, fill=MOVE_LABEL_COLORS.get(quality, "#aab7ba"))
     else:
-        prefix = f"MOVE {board.fullmove_number}  |  {turn}  |  "
+        prefix = f"MOVE {board.fullmove_number}  |  {turn}{clock_label}  |  "
         label = _move_quality_label(quality)
         full_line = prefix + label
         line_left = (LANDSCAPE_WIDTH - draw.textlength(full_line, font=small)) / 2
@@ -592,6 +594,7 @@ def _vertical_scene(
     status: str | None = None,
     white_country_code: str | None = None,
     black_country_code: str | None = None,
+    clock_text: str | None = None,
 ) -> Image.Image:
     image = Image.new("RGB", (VERTICAL_WIDTH, VERTICAL_HEIGHT), "#111820")
     draw = ImageDraw.Draw(image)
@@ -671,7 +674,8 @@ def _vertical_scene(
         _draw_move_badge(draw, (int(left + cell - 10), int(top + 10)), quality)
 
     turn = "WHITE TO MOVE" if board.turn == chess.WHITE else "BLACK TO MOVE"
-    prefix = f"MOVE {board.fullmove_number}  |  {turn}  |  "
+    clock_label = f"  |  {clock_text}" if clock_text else ""
+    prefix = f"MOVE {board.fullmove_number}  |  {turn}{clock_label}  |  "
     label = _move_quality_label(quality)
     full_line = prefix + label
     font = ImageFont.truetype(f"{FONT_DIR}/DejaVuSans.ttf", 16)
@@ -742,6 +746,7 @@ def _scene(
     recap: GameRecap | None = None,
     white_country_code: str | None = None,
     black_country_code: str | None = None,
+    clock_text: str | None = None,
 ) -> Image.Image:
     selected_layout = layout or STREAM_LAYOUT
     if selected_layout not in {"vertical", "landscape"}:
@@ -754,7 +759,7 @@ def _scene(
     renderer = _vertical_scene if selected_layout == "vertical" else _landscape_scene
     return renderer(title, white, black, board, last_move, subtitle, next_info,
                     quality, evaluation, opening, status, white_country_code,
-                    black_country_code)
+                    black_country_code, clock_text)
 
 
 def create_thumbnail(
@@ -805,6 +810,7 @@ class LiveOutput:
         self.white, self.black = "Paul Morphy", "Duke Karl / Count Isouard"
         self.white_country_code: str | None = None
         self.black_country_code: str | None = None
+        self.clock_text: str | None = None
         self.last_move: chess.Move | None = None
         self.quality: str | None = None
         self.evaluation: tuple[int | None, int | None] | None = None
@@ -882,11 +888,13 @@ class LiveOutput:
                evaluation: tuple[int | None, int | None] | None = None,
                opening: str | None = None,
                white_country_code: str | None = None,
-               black_country_code: str | None = None) -> None:
+               black_country_code: str | None = None,
+               clock_text: str | None = None) -> None:
         with self.frame_lock:
             self.board, self.white, self.black = board.copy(), white, black
             self.white_country_code = white_country_code
             self.black_country_code = black_country_code
+            self.clock_text = clock_text
             self.last_move = last_move
             self.animation_move = last_move
             self.animation_started = time.monotonic()
@@ -911,7 +919,7 @@ class LiveOutput:
                                 self.subtitle, self.next_info, self.quality,
                                 self.layout, self.evaluation, self.opening,
                                 self.status, self.recap, self.white_country_code,
-                                self.black_country_code).tobytes()
+                                self.black_country_code, self.clock_text).tobytes()
 
     def set_next_game(self, title: str, white: str, black: str) -> None:
         with self.frame_lock:
@@ -921,7 +929,8 @@ class LiveOutput:
                                 self.quality, self.layout, self.evaluation,
                                 self.opening, self.status, self.recap,
                                 white_country_code=self.white_country_code,
-                                black_country_code=self.black_country_code).tobytes()
+                                black_country_code=self.black_country_code,
+                                clock_text=self.clock_text).tobytes()
 
     def set_status(self, status: str | None) -> None:
         with self.frame_lock:
@@ -931,6 +940,7 @@ class LiveOutput:
                 self.subtitle, self.next_info, self.quality, self.layout,
                 self.evaluation, self.opening, self.status, self.recap,
                 self.white_country_code, self.black_country_code,
+                self.clock_text,
             ).tobytes()
 
     def play_game_intro(
@@ -962,6 +972,7 @@ class LiveOutput:
                 self.evaluation, self.opening, recap=self.recap,
                 white_country_code=self.white_country_code,
                 black_country_code=self.black_country_code,
+                clock_text=self.clock_text,
             ).tobytes()
 
     def enqueue_voice(self, pcm_audio: bytes) -> float:

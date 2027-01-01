@@ -7,6 +7,8 @@
 [Black "Duke Karl / Count Isouard"]
 [Result "1-0"]
 [Annotator "Chesscast"]
+[WhiteCountry "USA"]
+[BlackCountry "France"]
 
 1. e4 {[%book]} e5 {[%book]} 2. Nf3 {[%book]} d6 {[%book]} 3. d4 {[%book]} Bg4 {[%book]} 4. dxe5 Bxf3 5. Qxf3 dxe5
 6. Bc4 Nf6 7. Qb3 Qe7 8. Nc3 c6 9. Bg5 b5 10. Nxb5 cxb5

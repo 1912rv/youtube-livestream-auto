@@ -6,6 +6,8 @@
 [White "Adolf Anderssen"]
 [Black "Lionel Kieseritzky"]
 [Result "1-0"]
+[WhiteCountry "Germany"]
+[BlackCountry "France"]
 
 1. e4 {[%book]} e5 {[%book]} 2. f4 {[%book]} exf4 {[%book]} 3. Bc4 {[%book]} Qh4+ {[%book]} 4. Kf1 b5 5. Bxb5 Nf6
 6. Nf3 Qh6 7. d3 Nh5 8. Nh4 Qg5 9. Nf5 c6 10. g4 Nf6

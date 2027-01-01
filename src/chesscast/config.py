@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import socket
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -32,6 +33,18 @@ def _resolve_rtmp_url(value: str, ingest_url: str) -> str:
             "RTMP destination must include a stream key or publish path"
         )
     return value
+
+
+def validate_rtmp_destination(rtmp_url: str, *, timeout: float = 10.0) -> None:
+    parsed = urlparse(rtmp_url)
+    port = parsed.port or (443 if parsed.scheme.lower() == "rtmps" else 1935)
+    try:
+        with socket.create_connection((parsed.hostname, port), timeout=timeout):
+            pass
+    except OSError as error:
+        raise RuntimeError(
+            f"RTMP endpoint for {parsed.hostname} is not reachable"
+        ) from error
 
 
 @dataclass(frozen=True)
